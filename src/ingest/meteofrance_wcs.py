@@ -302,6 +302,8 @@ class RateLimiter:
         if rate_per_second <= 0:
             raise ValueError("rate must be positive")
         self._interval = 1.0 / rate_per_second
+        self._max_rate = rate_per_second
+        self._successes = 0
         self._clock = clock
         self._sleep = sleep
         self._next_slot = clock()
@@ -329,7 +331,21 @@ class RateLimiter:
         with self._lock:
             rate = max(min_rate, min(self.rate, self.rate * factor))
             self._interval = 1.0 / rate
+            self._successes = 0
             return rate
+
+    def success(self, every: int = 50, step: float = 0.25) -> float:
+        """Raise the rate by ``step`` after ``every`` successes in a row (additive increase).
+
+        Without it, a few 429 early in a run would keep the whole run at the floor.
+        The rate never exceeds the initial one.
+        """
+        with self._lock:
+            self._successes += 1
+            if self._successes >= every and self.rate < self._max_rate:
+                self._successes = 0
+                self._interval = 1.0 / min(self._max_rate, self.rate + step)
+            return self.rate
 
 
 # --------------------------------------------------------------------------- raw staging
@@ -513,6 +529,7 @@ class WcsClient:
             if status == 200:
                 if not resp.content.startswith(b"GRIB"):
                     raise WcsError(f"{req.key}: 200 without GRIB payload: {resp.text[:200]!r}")
+                self.limiter.success()
                 return resp.content
             if status == 401 and _is_expired_token(resp) and not refreshed:
                 self.auth.refresh(headers)

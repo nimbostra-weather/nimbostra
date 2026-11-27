@@ -422,3 +422,19 @@ def test_fetch_429_lowers_the_shared_rate():
     before = client.limiter.rate
     client.fetch(req())
     assert client.limiter.rate == pytest.approx(before * 0.8)
+
+
+def test_rate_limiter_recovers_after_successes():
+    clock = FakeClock()
+    limiter = RateLimiter(5.0, clock=clock.clock, sleep=clock.sleep)
+    limiter.slow_down(0.2)  # 1 req/s
+    for _ in range(49):
+        limiter.success()
+    assert limiter.rate == pytest.approx(1.0)
+    limiter.success()
+    assert limiter.rate == pytest.approx(1.25)
+    for _ in range(50 * 40):
+        limiter.success()
+    assert limiter.rate == pytest.approx(5.0)  # never above the initial rate
+    limiter.slow_down()
+    assert limiter.rate == pytest.approx(4.0)
