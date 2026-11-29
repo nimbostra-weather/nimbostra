@@ -1,9 +1,12 @@
-"""Freshness check of the published runs, and alerts.
+"""Freshness check of the published runs, disk space check, and alerts.
 
 ``python -m ingest.health`` exits 1 when the latest published run of a model in
 ``NIMBOSTRA_MODELS`` (default ``arome,arpege``) is older than
 ``ALERT_MAX_AGE_HOURS`` (default 12 h: runs every 3 to 6 h, plus the publication
-delay) and, with ``--notify``, sends one alert listing the late models.
+delay), or when the volume holding ``DATA_DIR`` is used at
+``DISK_WARN_PERCENT`` (default 80) or more; ``DISK_CRIT_PERCENT`` (default 90)
+marks the critical level. With ``--notify`` it sends one alert listing every
+problem.
 ``python -m ingest.health alert "<text>"`` only sends an alert (used by the
 systemd ``OnFailure=`` unit).
 
@@ -18,6 +21,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import socket
 import sys
 from dataclasses import dataclass
@@ -32,6 +36,9 @@ logger = logging.getLogger("ingest.health")
 
 DEFAULT_MAX_AGE_HOURS = 12.0
 DEFAULT_MODELS = ("arome", "arpege")
+DEFAULT_DISK_WARN_PERCENT = 80.0
+DEFAULT_DISK_CRIT_PERCENT = 90.0
+GB = 1e9
 
 
 def configured_models(env: dict[str, str] | None = None) -> tuple[str, ...]:
@@ -82,6 +89,84 @@ def check_freshness(
     return Freshness(model, run, age, max_age_hours)
 
 
+def disk_thresholds(env: dict[str, str] | None = None) -> tuple[float, float]:
+    """``(warn, crit)`` percentages from ``DISK_WARN_PERCENT`` / ``DISK_CRIT_PERCENT``."""
+    env = os.environ if env is None else env
+    warn = float(env.get("DISK_WARN_PERCENT") or DEFAULT_DISK_WARN_PERCENT)
+    crit = float(env.get("DISK_CRIT_PERCENT") or DEFAULT_DISK_CRIT_PERCENT)
+    if not 0 < warn <= crit <= 100:
+        raise ValueError(
+            f"seuils disque invalides : DISK_WARN_PERCENT={warn:g}, DISK_CRIT_PERCENT={crit:g}"
+            " (attendu 0 < warn <= crit <= 100)"
+        )
+    return warn, crit
+
+
+@dataclass(frozen=True)
+class DiskUsage:
+    """Space on the volume holding the data directory.
+
+    ``used_percent`` follows ``df``: used / (used + available to non-root
+    users), so the blocks reserved for root (5 % on ext4 by default) count as
+    unavailable, and the figure matches the ``Use%`` column of ``df``.
+    """
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    warn_percent: float = DEFAULT_DISK_WARN_PERCENT
+    crit_percent: float = DEFAULT_DISK_CRIT_PERCENT
+
+    @property
+    def used_percent(self) -> float:
+        usable = self.used_bytes + self.free_bytes
+        return 100.0 * self.used_bytes / usable if usable else 100.0
+
+    @property
+    def level(self) -> str:
+        """``ok``, ``warning`` or ``critical``."""
+        if self.used_percent >= self.crit_percent:
+            return "critical"
+        if self.used_percent >= self.warn_percent:
+            return "warning"
+        return "ok"
+
+    @property
+    def ok(self) -> bool:
+        return self.level == "ok"
+
+    def message(self) -> str:
+        state = {"ok": "normal", "warning": "alerte", "critical": "critique"}[self.level]
+        return (
+            f"disque : {self.used_percent:.1f} % utilisé, {self.free_bytes / GB:.1f} Go libres "
+            f"({state}, seuils {self.warn_percent:g} % / {self.crit_percent:g} %)"
+        )
+
+    def as_json(self) -> dict:
+        return {
+            "status": self.level,
+            "used_percent": round(self.used_percent, 1),
+            "free_gb": round(self.free_bytes / GB, 1),
+            "total_gb": round(self.total_bytes / GB, 1),
+            "warn_percent": self.warn_percent,
+            "crit_percent": self.crit_percent,
+        }
+
+
+def check_disk(
+    path: Path,
+    *,
+    warn_percent: float = DEFAULT_DISK_WARN_PERCENT,
+    crit_percent: float = DEFAULT_DISK_CRIT_PERCENT,
+) -> DiskUsage:
+    """Usage of the volume holding ``path`` (or its nearest existing parent)."""
+    p = Path(path).absolute()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    usage = shutil.disk_usage(p)
+    return DiskUsage(usage.total, usage.used, usage.free, warn_percent, crit_percent)
+
+
 def send_alert(text: str, url: str | None, http: httpx.Client | None = None) -> bool:
     """POST ``text`` to ``url``; always log it. Returns True if the POST succeeded."""
     logger.warning("ALERT: %s", text)
@@ -128,17 +213,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     max_age = float(os.environ.get("ALERT_MAX_AGE_HOURS", DEFAULT_MAX_AGE_HOURS))
-    checks = [
+    warn, crit = disk_thresholds()
+    checks: list[Freshness | DiskUsage] = [
         check_freshness(args.data / m, m, max_age_hours=max_age)
         for m in (args.model or configured_models())
     ]
-    for f in checks:
-        print(f.message())
-    late = [f for f in checks if not f.ok]
-    if not late:
+    checks.append(check_disk(args.data, warn_percent=warn, crit_percent=crit))
+    for c in checks:
+        print(c.message())
+    problems = [c for c in checks if not c.ok]
+    if not problems:
         return 0
     if args.notify:
-        send_alert(f"[{host}] " + " ; ".join(f.message() for f in late), url)
+        send_alert(f"[{host}] " + " ; ".join(c.message() for c in problems), url)
     return 1
 
 
