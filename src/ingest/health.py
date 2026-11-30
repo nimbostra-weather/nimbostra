@@ -1,8 +1,15 @@
-"""Freshness check of the published runs, and alerts.
+"""Freshness check of the published runs, disk space check, and alerts.
 
-``python -m ingest.health`` exits 1 when the latest published AROME run is older
-than ``ALERT_MAX_AGE_HOURS`` (default 12 h: runs every 3 to 6 h, plus the
-publication delay) and, with ``--notify``, sends an alert.
+``python -m ingest.health`` exits 1 when the latest published run of a model in
+``NIMBOSTRA_MODELS`` (default ``arome,arpege``) is older than
+``ALERT_MAX_AGE_HOURS`` (default 12 h: runs every 3 to 6 h, plus the publication
+delay), or when the volume holding ``DATA_DIR`` is used at
+``DISK_WARN_PERCENT`` (default 80) or more; ``DISK_CRIT_PERCENT`` (default 90)
+marks the critical level. With ``--notify`` it sends one alert listing every
+problem.
+A model published later than that keeps a higher floor (IFS 0.1°: about 9.5 h
+after the run, every 6 h, so up to ~16 h old just before the next one);
+``ALERT_MAX_AGE_HOURS_<MODEL>`` (e.g. ``ALERT_MAX_AGE_HOURS_IFS``) overrides both.
 ``python -m ingest.health alert "<text>"`` only sends an alert (used by the
 systemd ``OnFailure=`` unit).
 
@@ -17,6 +24,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import socket
 import sys
 from dataclasses import dataclass
@@ -30,6 +38,30 @@ from ingest.dotenv import load_dotenv
 logger = logging.getLogger("ingest.health")
 
 DEFAULT_MAX_AGE_HOURS = 12.0
+DEFAULT_MODELS = ("arome", "arpege")
+DEFAULT_DISK_WARN_PERCENT = 80.0
+DEFAULT_DISK_CRIT_PERCENT = 90.0
+GB = 1e9
+# Lowest threshold that does not raise false alerts for slowly published models.
+MIN_MAX_AGE_HOURS = {"ifs": 18.0}
+
+
+def max_age_for(model: str, env: dict[str, str] | None = None) -> float:
+    """Alert threshold of ``model``: its own variable, else max(global, model floor)."""
+    env = os.environ if env is None else env
+    specific = env.get(f"ALERT_MAX_AGE_HOURS_{model.upper()}")
+    if specific:
+        return float(specific)
+    base = float(env.get("ALERT_MAX_AGE_HOURS") or DEFAULT_MAX_AGE_HOURS)
+    return max(base, MIN_MAX_AGE_HOURS.get(model, 0.0))
+
+
+def configured_models(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    """Models served and checked: ``NIMBOSTRA_MODELS`` (comma-separated) or the default."""
+    env = os.environ if env is None else env
+    raw = env.get("NIMBOSTRA_MODELS", "")
+    models = tuple(m.strip() for m in raw.split(",") if m.strip())
+    return models or DEFAULT_MODELS
 
 
 @dataclass(frozen=True)
@@ -72,6 +104,84 @@ def check_freshness(
     return Freshness(model, run, age, max_age_hours)
 
 
+def disk_thresholds(env: dict[str, str] | None = None) -> tuple[float, float]:
+    """``(warn, crit)`` percentages from ``DISK_WARN_PERCENT`` / ``DISK_CRIT_PERCENT``."""
+    env = os.environ if env is None else env
+    warn = float(env.get("DISK_WARN_PERCENT") or DEFAULT_DISK_WARN_PERCENT)
+    crit = float(env.get("DISK_CRIT_PERCENT") or DEFAULT_DISK_CRIT_PERCENT)
+    if not 0 < warn <= crit <= 100:
+        raise ValueError(
+            f"seuils disque invalides : DISK_WARN_PERCENT={warn:g}, DISK_CRIT_PERCENT={crit:g}"
+            " (attendu 0 < warn <= crit <= 100)"
+        )
+    return warn, crit
+
+
+@dataclass(frozen=True)
+class DiskUsage:
+    """Space on the volume holding the data directory.
+
+    ``used_percent`` follows ``df``: used / (used + available to non-root
+    users), so the blocks reserved for root (5 % on ext4 by default) count as
+    unavailable, and the figure matches the ``Use%`` column of ``df``.
+    """
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    warn_percent: float = DEFAULT_DISK_WARN_PERCENT
+    crit_percent: float = DEFAULT_DISK_CRIT_PERCENT
+
+    @property
+    def used_percent(self) -> float:
+        usable = self.used_bytes + self.free_bytes
+        return 100.0 * self.used_bytes / usable if usable else 100.0
+
+    @property
+    def level(self) -> str:
+        """``ok``, ``warning`` or ``critical``."""
+        if self.used_percent >= self.crit_percent:
+            return "critical"
+        if self.used_percent >= self.warn_percent:
+            return "warning"
+        return "ok"
+
+    @property
+    def ok(self) -> bool:
+        return self.level == "ok"
+
+    def message(self) -> str:
+        state = {"ok": "normal", "warning": "alerte", "critical": "critique"}[self.level]
+        return (
+            f"disque : {self.used_percent:.1f} % utilisé, {self.free_bytes / GB:.1f} Go libres "
+            f"({state}, seuils {self.warn_percent:g} % / {self.crit_percent:g} %)"
+        )
+
+    def as_json(self) -> dict:
+        return {
+            "status": self.level,
+            "used_percent": round(self.used_percent, 1),
+            "free_gb": round(self.free_bytes / GB, 1),
+            "total_gb": round(self.total_bytes / GB, 1),
+            "warn_percent": self.warn_percent,
+            "crit_percent": self.crit_percent,
+        }
+
+
+def check_disk(
+    path: Path,
+    *,
+    warn_percent: float = DEFAULT_DISK_WARN_PERCENT,
+    crit_percent: float = DEFAULT_DISK_CRIT_PERCENT,
+) -> DiskUsage:
+    """Usage of the volume holding ``path`` (or its nearest existing parent)."""
+    p = Path(path).absolute()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    usage = shutil.disk_usage(p)
+    return DiskUsage(usage.total, usage.used, usage.free, warn_percent, crit_percent)
+
+
 def send_alert(text: str, url: str | None, http: httpx.Client | None = None) -> bool:
     """POST ``text`` to ``url``; always log it. Returns True if the POST succeeded."""
     logger.warning("ALERT: %s", text)
@@ -101,7 +211,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("command", nargs="?", default="check", choices=["check", "alert"])
     ap.add_argument("text", nargs="?", default="", help="alert text (command alert)")
     ap.add_argument("--notify", action="store_true", help="send an alert when stale")
-    ap.add_argument("--model", default="arome")
+    ap.add_argument(
+        "--model",
+        action="append",
+        default=None,
+        help="model to check, repeatable (default: $NIMBOSTRA_MODELS or arome,arpege)",
+    )
     ap.add_argument("--data", type=Path, default=Path(os.environ.get("DATA_DIR", "data/zarr")))
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -112,13 +227,19 @@ def main(argv: list[str] | None = None) -> int:
         send_alert(f"[{host}] {args.text or 'échec sans détail'}", url)
         return 0
 
-    max_age = float(os.environ.get("ALERT_MAX_AGE_HOURS", DEFAULT_MAX_AGE_HOURS))
-    f = check_freshness(args.data / args.model, args.model, max_age_hours=max_age)
-    print(f.message())
-    if f.ok:
+    warn, crit = disk_thresholds()
+    checks: list[Freshness | DiskUsage] = [
+        check_freshness(args.data / m, m, max_age_hours=max_age_for(m))
+        for m in (args.model or configured_models())
+    ]
+    checks.append(check_disk(args.data, warn_percent=warn, crit_percent=crit))
+    for c in checks:
+        print(c.message())
+    problems = [c for c in checks if not c.ok]
+    if not problems:
         return 0
     if args.notify:
-        send_alert(f"[{host}] {f.message()}", url)
+        send_alert(f"[{host}] " + " ; ".join(c.message() for c in problems), url)
     return 1
 
 

@@ -1,4 +1,5 @@
-# Alert when the latest published run is older than ALERT_MAX_AGE_HOURS.
+# Alert when the latest published run is older than ALERT_MAX_AGE_HOURS,
+# or when the DATA_DIR volume is used at DISK_WARN_PERCENT or more.
 [Unit]
 Description=Nimbostra: run freshness check
 
@@ -9,7 +10,7 @@ Group=nimbostra
 WorkingDirectory=/opt/nimbostra/src
 EnvironmentFile=/opt/nimbostra/.env
 ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.health check --notify
-# Exit 1 means "stale" and the alert is already sent: no second alert.
+# Exit 1 means "stale or disk full" and the alert is already sent: no second alert.
 SuccessExitStatus=1
 NoNewPrivileges=yes
 ProtectSystem=strict

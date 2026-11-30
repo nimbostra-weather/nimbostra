@@ -4,10 +4,13 @@ Routes:
 - ``GET /v1/models``: available models, their current run, grid extent and variables;
 - ``GET /v1/raw/{model}/point``: stored values interpolated at a point, no correction;
 - ``GET /v1/forecast/point``: altitude-corrected forecast with derived quantities
-  (deterministic AROME for now; the multi-model clusters come later).
+  (one deterministic model, AROME by default; the multi-model clusters come later).
 
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
-(environment or ``.env``). Endpoints are plain ``def``: FastAPI runs them in its
+(environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
+(comma-separated, default ``arome,arpege``; add ``ifs`` for ECMWF IFS).
+Every response names its data sources in ``attribution``: the ECMWF CC BY 4.0
+terms require it for IFS. Endpoints are plain ``def``: FastAPI runs them in its
 thread pool, which suits the blocking Zarr reads.
 
 Responses carry ``Cache-Control`` and an ``ETag`` derived from the run and the
@@ -22,7 +25,9 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -32,12 +37,28 @@ from fastapi.responses import JSONResponse
 
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
-from ingest.health import DEFAULT_MAX_AGE_HOURS, check_freshness
+from ingest.health import (
+    check_disk,
+    check_freshness,
+    configured_models,
+    disk_thresholds,
+    max_age_for,
+)
 from point.reader import ElevationSource, NoRun, OutOfDomain, RunStore, derive, read_raw
 
 API_VERSION = "v1"
 CACHE_SECONDS = 300
-ATTRIBUTION = "Source : Météo-France (Licence Ouverte Etalab 2.0)"
+METEOFRANCE_ATTRIBUTION = "Source : Météo-France (Licence Ouverte Etalab 2.0)"
+# Wording required by the ECMWF open data terms (CC BY 4.0): the English
+# sentence, copyright, source, licence, disclaimer and the changes made.
+ECMWF_ATTRIBUTION = (
+    "This service is based on data and products of the European Centre for "
+    "Medium-Range Weather Forecasts (ECMWF). Source : www.ecmwf.int, © {year} ECMWF, "
+    "licence CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). "
+    "Données recadrées, interpolées au point et converties d'unités par Nimbostra ; "
+    "l'ECMWF n'est pas responsable de leur exactitude ni de leur utilisation."
+)
+ATTRIBUTIONS = {"meteofrance": METEOFRANCE_ATTRIBUTION, "ecmwf": ECMWF_ATTRIBUTION}
 
 Lat = Annotated[float, Query(ge=-90, le=90, description="Latitude en degrés décimaux")]
 Lon = Annotated[float, Query(ge=-180, le=180, description="Longitude en degrés décimaux")]
@@ -49,11 +70,24 @@ class ModelInfo:
     name: str
     label: str
     resolution: str
+    provider: str = "meteofrance"
+
+    def attribution(self, year: int | None = None) -> str:
+        year = year or datetime.now(UTC).year
+        return ATTRIBUTIONS[self.provider].format(year=year)
 
 
 KNOWN_MODELS = {
     "arome": ModelInfo("arome", "AROME (Météo-France)", "0.01°"),
+    "arpege": ModelInfo("arpege", "ARPEGE (Météo-France)", "0.1°"),
+    "ifs": ModelInfo("ifs", "IFS (ECMWF)", "0.1°", provider="ecmwf"),
 }
+
+
+def attribution(models: Iterable[str]) -> str:
+    """Attributions of the given models' providers, each once, in model order."""
+    texts = [KNOWN_MODELS[m].attribution() for m in models if m in KNOWN_MODELS]
+    return " | ".join(dict.fromkeys(texts))
 
 
 @dataclass
@@ -132,7 +166,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is None:
         load_dotenv()
         data_dir = Path(os.environ.get("DATA_DIR", "data/zarr"))
-        settings = Settings(data_dir=data_dir, dem=open_dem(data_dir))
+        models = tuple(m for m in configured_models() if m in KNOWN_MODELS)
+        settings = Settings(data_dir=data_dir, models=models, dem=open_dem(data_dir))
     app = FastAPI(
         title="Nimbostra API",
         version="0.1.0",
@@ -152,17 +187,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/health")
     def health() -> Response:
-        """Freshness of each model's latest run: 200 if all fresh, else 503.
+        """Freshness of each model's latest run and disk usage of ``DATA_DIR``.
 
-        Meant for an external uptime monitor; never cached.
+        ``status`` is, by priority: ``critical`` (disk at ``DISK_CRIT_PERCENT``
+        or more), ``stale`` (a model is late), ``warning`` (disk at
+        ``DISK_WARN_PERCENT`` or more), ``ok``. HTTP 503 for ``critical`` and
+        ``stale``, 200 otherwise: a disk warning is reported by the local alert
+        and in the body, without making an external uptime monitor page.
+        Never cached; the data path is not exposed.
         """
-        max_age = float(os.environ.get("ALERT_MAX_AGE_HOURS", DEFAULT_MAX_AGE_HOURS))
         checks = [
-            check_freshness(settings.data_dir / name, name, max_age_hours=max_age)
+            check_freshness(settings.data_dir / name, name, max_age_hours=max_age_for(name))
             for name in settings.models
         ]
+        warn, crit = disk_thresholds()
+        disk = check_disk(settings.data_dir, warn_percent=warn, crit_percent=crit)
+        if disk.level == "critical":
+            status = "critical"
+        elif not all(c.ok for c in checks):
+            status = "stale"
+        else:
+            status = disk.level
         body = {
-            "status": "ok" if all(c.ok for c in checks) else "stale",
+            "status": status,
+            "disk": disk.as_json(),
             "models": {
                 c.model: {
                     "run": c.run.strftime("%Y-%m-%dT%H:%M:%SZ") if c.run else None,
@@ -172,8 +220,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for c in checks
             },
         }
-        status = 200 if body["status"] == "ok" else 503
-        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        code = 503 if status in ("critical", "stale") else 200
+        return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/models")
     def models(request: Request) -> Response:
@@ -181,7 +229,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         out, runs = [], []
         for name in settings.models:
             info = KNOWN_MODELS[name]
-            entry: dict = {"name": name, "label": info.label, "resolution": info.resolution}
+            entry: dict = {
+                "name": name,
+                "label": info.label,
+                "resolution": info.resolution,
+                "attribution": info.attribution(),
+            }
             try:
                 run, group = open_latest(name)
             except HTTPException:
@@ -210,7 +263,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             runs.append(entry["run"])
             out.append(entry)
         timer.step("read")
-        body = {"models": out, "attribution": ATTRIBUTION}
+        body = {"models": out, "attribution": attribution(settings.models)}
         return _cached(request, body, _etag("models", *runs), timer)
 
     @app.get("/v1/raw/{model}/point")
@@ -239,6 +292,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timer.step("read")
         body = data.to_json()
         body["static"] = {k: round(v, 1) for k, v in data.static.items()}
+        body["attribution"] = KNOWN_MODELS[model].attribution(run.year)
         return _cached(request, body, etag, timer)
 
     @app.get("/v1/forecast/point")
@@ -250,7 +304,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             float | None,
             Query(ge=-500, le=5000, description="Altitude du lieu en m (sinon MNT ou modèle)"),
         ] = None,
-        model: Annotated[str, Query(description="Modèle (AROME seul pour l'instant)")] = "arome",
+        model: Annotated[
+            str, Query(description="Modèle déterministe : arome, arpege ou ifs")
+        ] = "arome",
     ) -> Response:
         timer = Timer()
         run, group = open_latest(model)
@@ -265,6 +321,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         forecast = derive(raw, elevation=alt, dem=settings.dem)
         timer.step("derive")
         body = forecast.to_json()
+        body["attribution"] = KNOWN_MODELS[model].attribution(run.year)
         return _cached(request, body, etag, timer)
 
     return app
