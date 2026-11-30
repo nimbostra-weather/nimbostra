@@ -12,14 +12,16 @@ Vérifié le 2026-11-27 sur les pages ECMWF « ECMWF open data: real-time
 forecasts from IFS and AIFS », « what's new at 0.1° », la page open data, et
 sur les listings et index du miroir AWS.
 
-- Miroirs, dans l'ordre d'essai par défaut (`ECMWF_SOURCES=aws,ecmwf`) :
+- Miroirs, dans l'ordre d'essai par défaut (`ECMWF_SOURCES=google,aws,ecmwf`) :
+  - Google `https://storage.googleapis.com/ecmwf-open-data` : mêmes fichiers,
+    `Range` accepté, 404 propre pour un fichier absent. Placé en tête le
+    2026-11-30, quand AWS répondait `503 SlowDown` à presque toutes les
+    requêtes (même à 1 req/s, depuis le serveur comme depuis un autre hôte) ;
   - AWS `https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com`, rétention
     longue (des dates depuis 2023 sont listées) ;
   - ECMWF `https://data.ecmwf.int/forecasts`, environ 2 à 4 jours de
     rétention, limite de 500 à 2000 connexions simultanées pour tous les
     utilisateurs ;
-  - Google `https://storage.googleapis.com/ecmwf-open-data` (accepté par
-    `--sources google`, non testé).
 - Fichier d'une échéance :
   `{racine}/20261127/00z/ifs/0p1/oper/20261127000000-24h-oper-fc-sfc.grib2`,
   avec son index `…-sfc.index` (une ligne JSON par message, `_offset` et
@@ -57,7 +59,10 @@ garde les deux derniers runs (~2,6 Go).
   `--rate`).
 - Un `503 SlowDown` (S3) ou un `429` met tous les fils en pause et baisse le
   débit de 30 %. Une erreur `500/502/504` ou réseau est réessayée.
-- Une échéance qui échoue sur le premier miroir est demandée au suivant.
+- Une échéance qui échoue sur le premier miroir est demandée au suivant. Un
+  miroir encore saturé après ses 6 essais est abandonné pour le reste du run
+  (message « source dropped for this run ») et le débit repart de sa valeur
+  initiale sur le suivant.
 - Chaque message reçu est vérifié (longueur, `GRIB` … `7777`) ; un message
   invalide est redemandé une fois.
 - Relancer reprend là où on s'était arrêté : les échéances déjà présentes ne
