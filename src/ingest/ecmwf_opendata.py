@@ -59,10 +59,11 @@ SOURCES = {
     "ecmwf": "https://data.ecmwf.int/forecasts",
     "google": "https://storage.googleapis.com/ecmwf-open-data",
 }
-# Google first: on 2026-11-30 AWS answered 503 SlowDown to most GETs, even the
-# first one at 1 req/s and from several hosts, while Google served the same
-# files (200, Range, 404 for a missing file).
-DEFAULT_SOURCES = ("google", "aws", "ecmwf")
+# data.ecmwf.int first: from the production server on 2026-11-30 it served one
+# ENS lead time (550 messages, 268 MB) in 6.6 s at 83 req/s without a single
+# 503. Google served the same files from another host (200, Range, 404 for a
+# missing file). AWS answered 503 SlowDown to most GETs, even at 1 req/s.
+DEFAULT_SOURCES = ("ecmwf", "google", "aws")
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, read=120.0)
 PACKAGE = "sfc"
 
@@ -90,6 +91,12 @@ class OpenDataModel:
     short_run_max_lead: int = 144
     rate_per_second: float = 10.0
     workers: int = 4
+    # Ensembles: number of perturbed members expected for each parameter (0: a
+    # single deterministic or control field), and other file families fetched
+    # for each lead time (the control forecast of an ensemble).
+    members: int = 0
+    package: str = PACKAGE
+    extra: tuple[OpenDataModel, ...] = ()
 
     def steps(self, run: datetime) -> list[int]:
         """Lead times (hours) of ``run`` up to ``max_lead_hours``."""
@@ -134,7 +141,40 @@ IFS_01 = OpenDataModel(
     optional_at_zero=("tp", "sf", "10fg"),
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
 )
-MODELS = {m.name: m for m in (IFS_01,)}
+# IFS ensemble at 0.25°, runs 00z and 12z (Lionel's choice, 2026-11-27): the 50
+# perturbed members of ``enfo ef`` (type pf in the index) plus the control
+# forecast ``oper fc`` at the same resolution as member 0, which also carries
+# the orography. ``enfo`` has no control member and no surface geopotential.
+IFS_ENS_CONTROL = OpenDataModel(
+    name="ifs-ens",
+    grid="0.25",
+    resol="0p25",
+    stream="oper",
+    type="fc",
+    params=IFS_PARAMS,
+    static_params=("z",),
+    optional_at_zero=("tp", "sf", "10fg"),
+    aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
+    package="control",
+)
+IFS_ENS_025 = OpenDataModel(
+    name="ifs-ens",
+    grid="0.25",
+    resol="0p25",
+    stream="enfo",
+    type="ef",
+    params=IFS_PARAMS,
+    optional_at_zero=("tp", "sf", "10fg"),
+    aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
+    run_hours=(0, 12),
+    # ~29 000 range requests per run; 40 req/s keeps it under ~15 min.
+    rate_per_second=40.0,
+    workers=8,
+    members=50,
+    package="members",
+    extra=(IFS_ENS_CONTROL,),
+)
+MODELS = {m.name: m for m in (IFS_01, IFS_ENS_025)}
 
 
 # --------------------------------------------------------------------------- errors
@@ -193,7 +233,11 @@ def parse_index(text: str) -> list[IndexRecord]:
 
 
 def select(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> list[IndexRecord]:
-    """Surface records wanted at ``step``, in file order; error if one is missing."""
+    """Surface records wanted at ``step``, in file order; error if one is missing.
+
+    For an ensemble every wanted parameter must come with ``model.members``
+    distinct member numbers, once each.
+    """
     wanted = model.wanted(step)
     chosen = [r for r in records if r.levtype == "sfc" and model.canonical(r.param) in wanted]
     found = {model.canonical(r.param) for r in chosen}
@@ -201,9 +245,14 @@ def select(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> l
     missing = sorted(wanted - found - optional)
     if missing:
         raise OpenDataError(f"+{step}h: index lacks {missing}")
-    dupes = [p for p in found if sum(model.canonical(r.param) == p for r in chosen) > 1]
+    keys = [(model.canonical(r.param), r.number) for r in chosen]
+    dupes = sorted({k[0] for k in keys if keys.count(k) > 1})
     if dupes:
-        raise OpenDataError(f"+{step}h: several messages for {sorted(dupes)}")
+        raise OpenDataError(f"+{step}h: several messages for {dupes}")
+    expected = max(model.members, 1)
+    short = sorted(p for p in found if sum(k[0] == p for k in keys) != expected)
+    if short:
+        raise OpenDataError(f"+{step}h: not {expected} member(s) for {short}")
     return sorted(chosen, key=lambda r: r.offset)
 
 
@@ -367,12 +416,18 @@ class OpenDataClient:
 
     # ----------------------------------------------------------------- download
 
-    def fetch_step(self, run: datetime, step: int, dest: Path) -> tuple[int, int]:
-        """Stage the wanted messages of one lead time. Returns (messages, bytes)."""
+    def fetch_step(
+        self, run: datetime, step: int, dest: Path, part: OpenDataModel | None = None
+    ) -> tuple[int, int]:
+        """Stage the wanted messages of one lead time of ``part`` (default: the model).
+
+        Returns (messages, bytes).
+        """
+        part = part or self.model
         errors = []
         for base in self.active_sources():
             try:
-                return self._fetch_step_from(base, run, step, dest)
+                return self._fetch_step_from(base, run, step, dest, part)
             except RetriesExhausted as exc:
                 errors.append(str(exc))
                 self._drop(base, exc)
@@ -381,11 +436,13 @@ class OpenDataClient:
                 logger.warning("%s", exc)
         raise OpenDataError(" ; ".join(errors) or "no source left")
 
-    def _fetch_step_from(self, base: str, run: datetime, step: int, dest: Path) -> tuple[int, int]:
-        url = self.model.file_url(base, run, step)
-        tag = f"{format_run(run)} +{step}h"
+    def _fetch_step_from(
+        self, base: str, run: datetime, step: int, dest: Path, part: OpenDataModel
+    ) -> tuple[int, int]:
+        url = part.file_url(base, run, step)
+        tag = f"{format_run(run)} {part.stream} +{step}h"
         index = self._get(url.removesuffix(".grib2") + ".index", what=f"{tag} index")
-        records = select(parse_index(index.decode()), self.model, step)
+        records = select(parse_index(index.decode()), part, step)
 
         def fetch(rec: IndexRecord) -> bytes:
             rng = f"bytes={rec.offset}-{rec.offset + rec.length - 1}"
@@ -414,21 +471,23 @@ class OpenDataClient:
         report = DownloadReport(run=run)
         calls0, throttled0 = self.http_calls, self.throttled
         steps = self.model.steps(run)
+        parts = (self.model, *self.model.extra)
         try:
             for step in steps:
-                dest = stage.path / PACKAGE / f"{step_label(step)}.grib2"
-                if dest.exists():
-                    report.skipped += 1
-                    continue
-                try:
-                    n, size = self.fetch_step(run, step, dest)
-                except OpenDataError as exc:
-                    report.failed.append((step, str(exc)))
-                    logger.error("%s +%dh: %s", format_run(run), step, exc)
-                    continue
-                report.fetched += 1
-                report.messages += n
-                report.bytes_fetched += size
+                for part in parts:
+                    dest = stage.path / part.package / f"{step_label(step)}.grib2"
+                    if dest.exists():
+                        report.skipped += 1
+                        continue
+                    try:
+                        n, size = self.fetch_step(run, step, dest, part)
+                    except OpenDataError as exc:
+                        report.failed.append((step, str(exc)))
+                        logger.error("%s +%dh: %s", format_run(run), step, exc)
+                        continue
+                    report.fetched += 1
+                    report.messages += n
+                    report.bytes_fetched += size
         finally:
             report.http_calls = self.http_calls - calls0
             report.throttled = self.throttled - throttled0
@@ -448,7 +507,8 @@ class OpenDataClient:
         stage = RunStage(Path(root), run)
         if stage.is_complete():
             logger.info("%s %s already staged", self.model.name, format_run(run))
-            return DownloadReport(run=run, skipped=len(self.model.steps(run)), complete=True)
+            files = len(self.model.steps(run)) * (1 + len(self.model.extra))
+            return DownloadReport(run=run, skipped=files, complete=True)
         return self.download_run(run, root)
 
 
@@ -469,7 +529,9 @@ def write_manifest(stage: RunStage, model: OpenDataModel, steps: Sequence[int]) 
         "model": model.name,
         "grid": model.grid,
         "run": format_run(stage.run),
-        "packages": {PACKAGE: [step_label(s) for s in steps]},
+        "packages": {
+            part.package: [step_label(s) for s in steps] for part in (model, *model.extra)
+        },
         "source": "ECMWF open data",
         "completed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
@@ -478,15 +540,19 @@ def write_manifest(stage: RunStage, model: OpenDataModel, steps: Sequence[int]) 
 
 def estimate(model: OpenDataModel, run: datetime) -> str:
     steps = model.steps(run)
-    messages = len(steps) * len(model.params) + len(model.static_params)
+    parts = (model, *model.extra)
+    messages = sum(
+        len(steps) * len(p.params) * max(p.members, 1) + len(p.static_params) for p in parts
+    )
+    requests = messages + len(steps) * len(parts)
     return (
         f"{len(steps)} lead times (+{steps[0]}..+{steps[-1]} h), about {messages} messages, "
-        f"{messages + len(steps)} requests with the indexes"
+        f"{requests} requests with the indexes"
     )
 
 
 def env_sources(env: dict[str, str] | None = None) -> tuple[str, ...]:
-    """``ECMWF_SOURCES`` (comma-separated names or URLs), default google, aws, ecmwf."""
+    """``ECMWF_SOURCES`` (comma-separated names or URLs), default ecmwf, google, aws."""
     env = os.environ if env is None else env
     raw = env.get("ECMWF_SOURCES", "")
     names = tuple(s.strip() for s in raw.split(",") if s.strip())

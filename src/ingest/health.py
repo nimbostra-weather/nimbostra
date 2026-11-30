@@ -43,13 +43,14 @@ DEFAULT_DISK_WARN_PERCENT = 80.0
 DEFAULT_DISK_CRIT_PERCENT = 90.0
 GB = 1e9
 # Lowest threshold that does not raise false alerts for slowly published models.
-MIN_MAX_AGE_HOURS = {"ifs": 18.0}
+MIN_MAX_AGE_HOURS = {"ifs": 18.0, "ifs-ens": 24.0}
 
 
 def max_age_for(model: str, env: dict[str, str] | None = None) -> float:
     """Alert threshold of ``model``: its own variable, else max(global, model floor)."""
     env = os.environ if env is None else env
-    specific = env.get(f"ALERT_MAX_AGE_HOURS_{model.upper()}")
+    # ifs-ens -> ALERT_MAX_AGE_HOURS_IFS_ENS (no hyphen in a variable name).
+    specific = env.get(f"ALERT_MAX_AGE_HOURS_{model.upper().replace('-', '_')}")
     if specific:
         return float(specific)
     base = float(env.get("ALERT_MAX_AGE_HOURS") or DEFAULT_MAX_AGE_HOURS)

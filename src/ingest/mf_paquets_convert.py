@@ -6,6 +6,7 @@ Usage (from ``src``):
   python -m ingest.mf_paquets_convert convert --keep 2 # then keep the 2 latest stores
   python -m ingest.mf_paquets_convert convert --model arpege
   python -m ingest.mf_paquets_convert convert --model ifs   # staged by ingest.ecmwf_fetch
+  python -m ingest.mf_paquets_convert convert --model ifs-ens
 
 Paths: ``$RAW_DIR/<model>`` (staged GRIB) and ``$DATA_DIR/<model>`` (Zarr stores).
 ``--constants`` (or ``<MODEL>_CONSTANTS``, e.g. ``ARPEGE_CONSTANTS``) names an
@@ -113,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             required=profile.required,
             constants=constants,
             attrs=profile.attrs,
+            spatial_chunk=profile.spatial_chunk,
         )
     except (ValueError, OSError) as exc:
         logger.error("%s: %s", format_run(run), exc)
