@@ -78,6 +78,10 @@ logger = logging.getLogger("ingest.arome_pe")
 
 MODEL = AROME_PE
 RUN_HOURS = (3, 9, 15, 21)
+# Runs fetched by default (Lionel, 2026-11-30): at the quota observed on 2026-11-27/28
+# (~30 GetCoverage calls per minute, ~6 h 40 per run) only 09z and 21z fit, and they
+# are the two runs that reach +51 h.
+FETCH_RUN_HOURS = (9, 21)
 # Meteociel (PE-AROME page, read 2026-11-27): 51 h for 09z/21z, 45 h for 03z/15z.
 # DescribeCoverage is authoritative when available.
 DEFAULT_MAX_LEAD_HOURS = {3: 45, 9: 51, 15: 45, 21: 51}
@@ -434,10 +438,15 @@ def offline_resolution(run: datetime, max_lead_hours: int | None = None) -> Reso
     )
 
 
-def latest_complete_runs(keys: Iterable[CoverageKey]) -> list[datetime]:
-    """Runs (most recent first) where every required variable has a coverage."""
+def latest_complete_runs(
+    keys: Iterable[CoverageKey], hours: Iterable[int] = RUN_HOURS
+) -> list[datetime]:
+    """Runs at ``hours`` (most recent first) where every required variable has a coverage."""
+    hours = set(hours)
     by_run: dict[datetime, set[str]] = {}
     for k in keys:
+        if k.run.hour not in hours:
+            continue
         by_run.setdefault(k.run, set()).add(k.indicator)
     out = []
     for run, inds in by_run.items():
@@ -658,17 +667,19 @@ def discover(
     run: datetime | None = None,
     cache: MetadataCache | None = None,
     describe: bool = True,
+    hours: Iterable[int] = FETCH_RUN_HOURS,
 ) -> Resolution:
-    """Resolve indicators and lead times for ``run`` (or the latest complete run).
+    """Resolve indicators and lead times for ``run`` (or the latest complete run at ``hours``).
 
     At most 2 calls, usually 1 or 0 with a cache. A failed DescribeCoverage falls
     back to the default lead times instead of failing.
     """
     keys = parse_capabilities(_capabilities_text(client, cache))
     if run is None:
-        runs = latest_complete_runs(keys)
+        runs = latest_complete_runs(keys, hours)
         if not runs:
-            raise WcsError("no run with every required variable in GetCapabilities")
+            hh = "/".join(f"{h:02d}z" for h in sorted(hours))
+            raise WcsError(f"no {hh} run with every required variable in GetCapabilities")
         run = runs[0]
     res = resolve(keys, run)
     cached = cache.time_axis(run) if cache is not None else None
@@ -991,10 +1002,19 @@ def parse_members(text: str) -> list[int]:
     return sorted(out)
 
 
-def latest_run_guess(now: datetime | None = None) -> datetime:
-    """Most recent nominal run time, for offline planning only."""
+def parse_hours(text: str) -> tuple[int, ...]:
+    hours = tuple(sorted({int(h) for h in text.split(",") if h}))
+    bad = [h for h in hours if h not in RUN_HOURS]
+    if bad or not hours:
+        raise argparse.ArgumentTypeError(f"run hours must be among {RUN_HOURS}: {text!r}")
+    return hours
+
+
+def latest_run_guess(now: datetime | None = None, hours: Iterable[int] = RUN_HOURS) -> datetime:
+    """Most recent nominal run time at ``hours``, for offline planning only."""
+    hours = set(hours)
     now = (now or datetime.now(UTC)).replace(minute=0, second=0, microsecond=0)
-    while now.hour not in RUN_HOURS:
+    while now.hour not in hours:
         now -= timedelta(hours=1)
     return now
 
@@ -1028,6 +1048,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run", type=parse_run, help="run as YYYYMMDDTHHZ (default: latest)")
     ap.add_argument("--members", type=parse_members, help="e.g. 0,1 or 0-24 (default: all)")
     ap.add_argument("--max-lead", type=int, help="last lead time in hours (tests)")
+    ap.add_argument(
+        "--hours",
+        type=parse_hours,
+        default=FETCH_RUN_HOURS,
+        help="run hours used when --run is not given (default 9,21)",
+    )
     ap.add_argument("--rate", type=float, default=5.0, help="requests per second (default 5)")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--budget", type=int, default=14_000, help="max calls for one fetch")
@@ -1054,7 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.command == "plan" and args.offline:
-        res = offline_resolution(args.run or latest_run_guess(), args.max_lead)
+        res = offline_resolution(args.run or latest_run_guess(hours=args.hours), args.max_lead)
         plan = build_plan(res, args.members, args.max_lead)
         _print_resolution(res)
         print(estimate(plan, args.rate))
@@ -1074,7 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
         client = _client(args)
         cache = MetadataCache(args.raw)
         if args.command == "check":
-            res = discover(client, args.run, cache)
+            res = discover(client, args.run, cache, hours=args.hours)
             _print_resolution(res)
             t2m = next(v for s, v in res.variables() if s.name == "t2m")
             req = CoverageRequest(MODEL, res.run, 0, t2m, STEP_SECONDS)
@@ -1099,7 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
                 logger.info("saved resolution is outdated, resolving the run again")
                 res = None
         if res is None:
-            res = discover(client, args.run, cache)
+            res = discover(client, args.run, cache, hours=args.hours)
             run_dir = args.raw / run_tag(res.run)
         missing_required = res.missing_required()
         _print_resolution(res)
