@@ -12,16 +12,17 @@ Vérifié le 2026-11-27 sur les pages ECMWF « ECMWF open data: real-time
 forecasts from IFS and AIFS », « what's new at 0.1° », la page open data, et
 sur les listings et index du miroir AWS.
 
-- Miroirs, dans l'ordre d'essai par défaut (`ECMWF_SOURCES=google,aws,ecmwf`) :
-  - Google `https://storage.googleapis.com/ecmwf-open-data` : mêmes fichiers,
-    `Range` accepté, 404 propre pour un fichier absent. Placé en tête le
-    2026-11-30, quand AWS répondait `503 SlowDown` à presque toutes les
-    requêtes (même à 1 req/s, depuis le serveur comme depuis un autre hôte) ;
-  - AWS `https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com`, rétention
-    longue (des dates depuis 2023 sont listées) ;
+- Miroirs, dans l'ordre d'essai par défaut (`ECMWF_SOURCES=ecmwf,google,aws`) :
   - ECMWF `https://data.ecmwf.int/forecasts`, environ 2 à 4 jours de
     rétention, limite de 500 à 2000 connexions simultanées pour tous les
-    utilisateurs ;
+    utilisateurs. Depuis le serveur le 2026-11-30 : une échéance ENS
+    (550 messages, 268 Mo) en 6,6 s, 83 req/s, aucun 503 ;
+  - Google `https://storage.googleapis.com/ecmwf-open-data` : mêmes fichiers,
+    `Range` accepté, 404 propre pour un fichier absent ;
+  - AWS `https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com`, rétention
+    longue (des dates depuis 2023 sont listées), mais `503 SlowDown` à presque
+    toutes les requêtes le 2026-11-30 (même à 1 req/s, depuis le serveur comme
+    depuis un autre hôte) : en dernier recours seulement.
 - Fichier d'une échéance :
   `{racine}/20261127/00z/ifs/0p1/oper/20261127000000-24h-oper-fc-sfc.grib2`,
   avec son index `…-sfc.index` (une ligne JSON par message, `_offset` et

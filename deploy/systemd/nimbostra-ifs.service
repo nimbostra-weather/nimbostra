@@ -1,6 +1,6 @@
 # Download the latest published ECMWF IFS 0.1° run (open data), then convert it to Zarr.
 # Both steps are no-ops when nothing new is published. No credentials needed;
-# ECMWF_SOURCES in .env may reorder the mirrors (default google,aws,ecmwf).
+# ECMWF_SOURCES in .env may reorder the mirrors (default ecmwf,google,aws).
 # Paths and user are defaults: adapt them (see docs/exploitation.md).
 [Unit]
 Description=Nimbostra: IFS ingestion (ECMWF open data -> Zarr)

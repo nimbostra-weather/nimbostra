@@ -9,7 +9,7 @@ Then convert with ``python -m ingest.mf_paquets_convert convert --model ifs``:
 the staging layout is the API Paquets one.
 
 No credentials. ``ECMWF_SOURCES`` (or ``--sources``) orders the mirrors,
-default ``google,aws,ecmwf``. Exit status: 0 complete or nothing new, 1 incomplete
+default ``ecmwf,google,aws``. Exit status: 0 complete or nothing new, 1 incomplete
 or failed download, 2 configuration.
 """
 
@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--sources",
         default=",".join(env_sources()),
-        help=f"mirrors in order, names among {sorted(SOURCES)} or URLs (default: google,aws,ecmwf)",
+        help=f"mirrors in order, names among {sorted(SOURCES)} or URLs (default: ecmwf,google,aws)",
     )
     ap.add_argument("--max-lead", type=int, default=None, help="last lead time in hours")
     ap.add_argument("--rate", type=float, default=None, help="requests per second, all workers")

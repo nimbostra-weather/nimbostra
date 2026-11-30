@@ -8,7 +8,7 @@ uvicorn api.app:app --host 127.0.0.1 --port 8000
 
 `DATA_DIR` (environnement ou `.env`) désigne le dossier des Zarr publiés
 (`$DATA_DIR/<modèle>/latest.json`) ; `NIMBOSTRA_MODELS` la liste des modèles
-servis (`arome,arpege` par défaut, `ifs` pour ECMWF IFS). La documentation interactive est servie sur
+servis (`arome,arpege` par défaut, `ifs` pour ECMWF IFS, `ifs-ens` pour l'ensemble IFS, dont seul le contrôle, membre 0, est lu pour l'instant). La documentation interactive est servie sur
 `/v1/docs`, le schéma sur `/v1/openapi.json`. L'API est publique, sans clé
 et, pour l'instant, sans limite de débit (voir `docs/exploitation.md`).
 
