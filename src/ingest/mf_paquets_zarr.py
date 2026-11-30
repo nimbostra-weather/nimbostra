@@ -183,9 +183,10 @@ ARPEGE_VARIABLES: tuple[VarSpec, ...] = (
 # ECMWF IFS 0.1° open data (``ingest.ecmwf_opendata``), names checked on the
 # real files of 2026-11-27 00z. No 2 m relative humidity: the reader derives it
 # from the dewpoint. ``tp`` is the total precipitation, ``sf`` its snow part.
-# ``10fg`` is the maximum over the last hour up to +144 h (stepRange 23-24 at
-# +24 h), over the 6 h step after (144-150 at +150 h): gusts between two 3-hourly
-# lead times are not seen. The orography is the geopotential ``z`` at +0 h.
+# The gust is ``10fg``, the maximum over the last hour up to +90 h (stepRange
+# 23-24 at +24 h): two hours out of three are not seen; ``10fg3`` over 3 h from
+# +93 to +144 h; ``10fg`` over 6 h after (144-150 at +150 h). The orography is
+# the geopotential ``z`` at +0 h.
 IFS_VARIABLES: tuple[VarSpec, ...] = (
     VarSpec("t2m", ("2t",), "degC", "instant", "heightAboveGround", 2, "2 m temperature"),
     VarSpec("d2m", ("2d",), "degC", "instant", "heightAboveGround", 2, "2 m dewpoint"),
@@ -193,12 +194,13 @@ IFS_VARIABLES: tuple[VarSpec, ...] = (
     VarSpec("v10", ("10v",), "m s-1", "instant", "heightAboveGround", 10, "10 m northward wind"),
     VarSpec(
         "gust10",
-        ("10fg",),
+        ("10fg", "10fg3", "10fg6"),
         "m s-1",
         "max",
         "heightAboveGround",
         10,
-        "10 m gust speed, max over the last hour (6 h after +144 h), not the whole step",
+        "10 m gust speed, max over the last hour up to +90 h (not the whole step), "
+        "over the step after",
     ),
     VarSpec("precip_total", ("tp",), "mm", "accum", description="total precipitation per step"),
     VarSpec("snow", ("sf",), "mm", "accum", description="snowfall (water equivalent) per step"),
