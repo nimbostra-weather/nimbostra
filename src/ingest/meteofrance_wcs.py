@@ -326,7 +326,7 @@ class RateLimiter:
     def rate(self) -> float:
         return 1.0 / self._interval
 
-    def slow_down(self, factor: float = 0.8, min_rate: float = 1.0) -> float:
+    def slow_down(self, factor: float = 0.8, min_rate: float = 0.25) -> float:
         """Lower the rate after a 429 (multiplicative decrease); return the new rate."""
         with self._lock:
             rate = max(min_rate, min(self.rate, self.rate * factor))

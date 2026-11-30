@@ -413,7 +413,7 @@ def test_rate_limiter_slows_down_after_429():
     limiter = RateLimiter(5.0, clock=clock.clock, sleep=clock.sleep)
     assert limiter.slow_down() == pytest.approx(4.0)
     assert limiter.slow_down(0.5) == pytest.approx(2.0)
-    assert limiter.slow_down(0.1) == pytest.approx(1.0)  # floor
+    assert limiter.slow_down(0.1) == pytest.approx(0.25)  # floor
 
 
 def test_fetch_429_lowers_the_shared_rate():

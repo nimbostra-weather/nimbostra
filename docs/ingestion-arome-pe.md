@@ -8,7 +8,10 @@ Module : `src/ingest/arome_pe.py`, au-dessus du client WCS
 - API « AROME Prévision d'Ensemble » du portail Météo-France,
   un service WCS par membre : `MF-NWP-HIGHRES-PEARO000-0025-FRANCE-WCS`
   à `...PEARO024...`, grille 0,025°.
-- Quota affiché sur data.gouv : 900 requêtes par minute.
+- Quota affiché sur data.gouv et sur l'abonnement : 900 requêtes par minute.
+  Constaté lors du premier run complet (27-28/11/2026) : environ 30
+  `GetCoverage` par minute seulement, avec des 429 même à 1 requête par
+  seconde. Restriction peut-être temporaire, à retester.
 - 25 membres (1 contrôle + 24 perturbés), runs 03, 09, 15 et 21 UTC.
   Échéance maximale 51 h pour 09z et 21z, 45 h pour 03z et 15z (page
   PE-AROME de Meteociel). Le module lit la vraie liste d'échéances par
@@ -90,7 +93,15 @@ fonctionne mais le Zarr n'a ni `orog` ni `lsm`.
 | 03z, 15z (45 h) | 11 375 champs + 0 à 4 |
 
 Soit environ 43 minutes à 5 requêtes par seconde (réglage par défaut),
-22 minutes à 10 par seconde. Les rafales en composantes coûtent à elles
+22 minutes à 10 par seconde, si le quota de 900 par minute est tenu. Au
+quota constaté de ~30 par minute, un run complet a pris 6 h 40 (12 875
+champs, aucun manquant, Zarr de 8 Go, brut de 6,1 Go).
+
+Runs ingérés : **09z et 21z seulement**, au pas horaire complet (choix du
+2026-11-30). Ce sont les deux runs qui vont jusqu'à +51 h, et 4 runs ne
+tiennent pas au quota constaté. Sans `--run`, `check`, `plan` et `fetch`
+prennent le dernier run 09z ou 21z complet ; `--hours 3,9,15,21` rétablit
+les quatre runs. Les rafales en composantes coûtent à elles
 seules 2 550 appels par run de 51 h. Le budget par défaut est de 14 000 appels :
 au-delà, rien n'est lancé.
 
@@ -102,7 +113,10 @@ au-delà, rien n'est lancé.
 - Téléchargement membre par membre : si plus de 20 % des champs d'un
   membre manquent, l'ingestion s'arrête au lieu de brûler le quota.
 - Arrêt immédiat sur erreur d'authentification.
-- Une 429 met en pause tous les fils (client WCS).
+- Une 429 met en pause tous les fils jusqu'à l'heure de reprise donnée par
+  le serveur, et baisse le débit de 20 % (plancher 0,25 requête par
+  seconde) ; 50 succès de suite le remontent de 0,25, sans dépasser le
+  débit de départ.
 
 ## Appels de métadonnées
 
