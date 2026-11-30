@@ -120,6 +120,16 @@ def test_select_reports_missing_fields_but_tolerates_accumulations_at_zero():
         select(no_accum, IFS_01, 3)
 
 
+def test_select_takes_the_three_hourly_gust_under_its_own_name():
+    params = [p for p in IFS_01.params if p != "10fg"]
+    recs = [IndexRecord(p, "sfc", i * 10, 10) for i, p in enumerate(params)]
+    gust3 = IndexRecord("10fg3", "sfc", 900, 10)
+    chosen = select([*recs, gust3], IFS_01, 96)
+    assert gust3 in chosen and len(chosen) == len(IFS_01.params)
+    with pytest.raises(OpenDataError, match="several"):
+        select([*recs, gust3, IndexRecord("10fg", "sfc", 950, 10)], IFS_01, 96)
+
+
 def test_parse_index_rejects_garbage():
     with pytest.raises(OpenDataError):
         parse_index('{"param": "2t"}')
@@ -486,3 +496,19 @@ def test_ifs_alert_threshold_has_a_floor():
     assert max_age_for("ifs", {}) == 18.0
     assert max_age_for("ifs", {"ALERT_MAX_AGE_HOURS": "24"}) == 24.0
     assert max_age_for("ifs", {"ALERT_MAX_AGE_HOURS_IFS": "10"}) == 10.0
+
+
+def test_first_source_answering_404_decides(short_model):
+    google = FakeMirror(SOURCES["google"], [])
+    aws = FakeMirror(AWS, [0, 3, 6], slow_down=10**6)
+    client = make_client([google, aws], short_model)
+    assert not client.is_published(RUN)
+    assert aws.requests == [] and client.down == set()
+
+
+def test_three_hourly_gust_message_is_stored_as_gust10():
+    from ingest.mf_paquets_zarr import IFS_VARIABLES, MessageMeta, _match
+
+    # Keys of the real message at +96 h (run 2026-11-27 00z, paramId 228028).
+    meta = MessageMeta("10fg3", "heightAboveGround", 10, "max", 96, "m s**-1")
+    assert _match(meta, IFS_VARIABLES).name == "gust10"

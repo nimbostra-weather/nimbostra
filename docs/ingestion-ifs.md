@@ -67,7 +67,10 @@ garde les deux derniers runs (~2,6 Go).
   invalide est redemandé une fois.
 - Relancer reprend là où on s'était arrêté : les échéances déjà présentes ne
   sont pas retéléchargées. Le manifeste n'est écrit que si toutes le sont.
-- Un run est jugé publié quand l'index de sa dernière échéance existe.
+- Un run est jugé publié quand l'index de sa dernière échéance existe. Le
+  premier miroir qui répond (200 ou 404) décide : les miroirs reçoivent les
+  fichiers à quelques minutes d'écart, et demander à un AWS saturé un run que
+  Google n'a pas encore coûtait ~25 s de 503 à chaque passage du timer.
 
 ## Variables
 
@@ -77,18 +80,24 @@ Noms vérifiés sur les fichiers réels du run 2026-11-27 00z.
 |----------|------|------------|---------------|----------|
 | t2m, d2m | 2t, 2d | K | °C | pas d'humidité à 2 m : elle est déduite de t2m et d2m à la lecture |
 | u10, v10 | 10u, 10v | m/s | m/s | |
-| gust10 | 10fg | m/s | m/s | voir ci-dessous |
+| gust10 | 10fg, 10fg3 | m/s | m/s | voir ci-dessous |
 | precip_total | tp | m cumulés | mm par pas | total toutes phases |
 | snow | sf | m d'eau cumulés | mm par pas | neige ; la pluie est le reste |
 | tcc, lcc | tcc, lcc | 0–1 | % | nébulosité totale et basse |
 | sp, mslp | sp, msl | Pa | hPa | |
 | orog | z à +0 h | m²/s² | m | géopotentiel de surface / g |
 
-**Rafales** : `10fg` est le maximum sur **la dernière heure** avant
-l'échéance (stepRange 23-24 à +24 h), puis sur 6 h après +144 h (144-150 à
-+150 h). Entre deux échéances de 3 h, deux heures sur trois ne sont pas
-couvertes : les rafales IFS sont sous-estimées. Elles sont hors de la distance
-des clusters ; seul l'affichage est concerné.
+**Rafales** (vérifié le 2026-11-30) :
+
+| Échéances | Paramètre | Période du maximum |
+|-----------|-----------|--------------------|
+| +3 à +90 h | `10fg` | **la dernière heure** seulement (stepRange 23-24 à +24 h) |
+| +93 à +144 h | `10fg3` | les 3 h du pas (93-96 à +96 h) |
+| +150 h et après | `10fg` | les 6 h du pas (144-150 à +150 h) |
+
+Jusqu'à +90 h, deux heures sur trois ne sont pas couvertes : les rafales IFS y
+sont sous-estimées. Elles sont hors de la distance des clusters ; seul
+l'affichage est concerné.
 
 ## Commandes
 

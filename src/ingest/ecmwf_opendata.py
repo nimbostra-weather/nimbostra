@@ -81,6 +81,8 @@ class OpenDataModel:
     static_params: tuple[str, ...] = ()
     # Accumulations and maxima: may be absent at lead time 0.
     optional_at_zero: tuple[str, ...] = ()
+    # Other index names of a parameter, by lead time range (e.g. the 3-hourly gust).
+    aliases: tuple[tuple[str, str], ...] = ()
     run_hours: tuple[int, ...] = (0, 6, 12, 18)
     max_lead_hours: int = 168
     # Lead time from which the step becomes 6-hourly, and last lead time of 06/18z runs.
@@ -105,6 +107,9 @@ class OpenDataModel:
             f"{run:%Y%m%d%H}0000-{step}h-{self.stream}-{self.type}{suffix}.grib2"
         )
 
+    def canonical(self, param: str) -> str:
+        return dict(self.aliases).get(param, param)
+
     def wanted(self, step: int) -> frozenset[str]:
         names = set(self.params)
         if step == 0:
@@ -113,8 +118,10 @@ class OpenDataModel:
 
 
 # Surface fields of the CLAUDE.md list; humidity comes from the dewpoint
-# (no 2 m relative humidity in the open data). ``10fg`` is the gust over the
-# last hour at +24 h (stepRange 23-24) and over 6 h at +150 h.
+# (no 2 m relative humidity in the open data). The gust is ``10fg`` "since the
+# previous post-processing" up to +90 h (hourly there, so the last hour only:
+# stepRange 23-24 at +24 h), ``10fg3`` from +93 to +144 h (3 h: 93-96 at +96 h),
+# then ``10fg`` again over 6 h (144-150 at +150 h); checked 2026-11-30.
 IFS_PARAMS = ("2t", "2d", "10u", "10v", "10fg", "msl", "sp", "tp", "sf", "tcc", "lcc")
 IFS_01 = OpenDataModel(
     name="ifs",
@@ -125,6 +132,7 @@ IFS_01 = OpenDataModel(
     params=IFS_PARAMS,
     static_params=("z",),
     optional_at_zero=("tp", "sf", "10fg"),
+    aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
 )
 MODELS = {m.name: m for m in (IFS_01,)}
 
@@ -187,13 +195,13 @@ def parse_index(text: str) -> list[IndexRecord]:
 def select(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> list[IndexRecord]:
     """Surface records wanted at ``step``, in file order; error if one is missing."""
     wanted = model.wanted(step)
-    chosen = [r for r in records if r.levtype == "sfc" and r.param in wanted]
-    found = {r.param for r in chosen}
+    chosen = [r for r in records if r.levtype == "sfc" and model.canonical(r.param) in wanted]
+    found = {model.canonical(r.param) for r in chosen}
     optional = set(model.optional_at_zero) if step == 0 else set()
     missing = sorted(wanted - found - optional)
     if missing:
         raise OpenDataError(f"+{step}h: index lacks {missing}")
-    dupes = [p for p in found if sum(r.param == p for r in chosen) > 1]
+    dupes = [p for p in found if sum(model.canonical(r.param) == p for r in chosen) > 1]
     if dupes:
         raise OpenDataError(f"+{step}h: several messages for {sorted(dupes)}")
     return sorted(chosen, key=lambda r: r.offset)
@@ -328,8 +336,11 @@ class OpenDataClient:
     def is_published(self, run: datetime) -> bool:
         """True if the index of the run's last lead time exists on a source.
 
-        A 404 asks the next source (a mirror may lag behind); a source that keeps
-        failing is dropped for the rest of the run, so it costs its retries once.
+        The first source that answers decides, 404 included: the mirrors get the
+        files within minutes of each other, and asking a throttled AWS about a
+        run Google does not have yet cost ~25 s of 503 at every timer tick
+        (2026-11-30). A source that keeps failing is dropped for the rest of the
+        run and the next one asked.
         """
         last = self.model.steps(run)[-1]
         for base in self.active_sources():
@@ -339,7 +350,7 @@ class OpenDataClient:
                 return True
             except NotPublished:
                 logger.info("%s: %s not published", base, format_run(run))
-                continue
+                return False
             except RetriesExhausted as exc:
                 self._drop(base, exc)
             except OpenDataError as exc:
