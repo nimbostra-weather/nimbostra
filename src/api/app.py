@@ -37,7 +37,13 @@ from fastapi.responses import JSONResponse
 
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
-from ingest.health import check_freshness, configured_models, max_age_for
+from ingest.health import (
+    check_disk,
+    check_freshness,
+    configured_models,
+    disk_thresholds,
+    max_age_for,
+)
 from point.reader import ElevationSource, NoRun, OutOfDomain, RunStore, derive, read_raw
 
 API_VERSION = "v1"
@@ -181,16 +187,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/health")
     def health() -> Response:
-        """Freshness of each model's latest run: 200 if all fresh, else 503.
+        """Freshness of each model's latest run and disk usage of ``DATA_DIR``.
 
-        Meant for an external uptime monitor; never cached.
+        ``status`` is, by priority: ``critical`` (disk at ``DISK_CRIT_PERCENT``
+        or more), ``stale`` (a model is late), ``warning`` (disk at
+        ``DISK_WARN_PERCENT`` or more), ``ok``. HTTP 503 for ``critical`` and
+        ``stale``, 200 otherwise: a disk warning is reported by the local alert
+        and in the body, without making an external uptime monitor page.
+        Never cached; the data path is not exposed.
         """
         checks = [
             check_freshness(settings.data_dir / name, name, max_age_hours=max_age_for(name))
             for name in settings.models
         ]
+        warn, crit = disk_thresholds()
+        disk = check_disk(settings.data_dir, warn_percent=warn, crit_percent=crit)
+        if disk.level == "critical":
+            status = "critical"
+        elif not all(c.ok for c in checks):
+            status = "stale"
+        else:
+            status = disk.level
         body = {
-            "status": "ok" if all(c.ok for c in checks) else "stale",
+            "status": status,
+            "disk": disk.as_json(),
             "models": {
                 c.model: {
                     "run": c.run.strftime("%Y-%m-%dT%H:%M:%SZ") if c.run else None,
@@ -200,8 +220,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for c in checks
             },
         }
-        status = 200 if body["status"] == "ok" else 503
-        return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+        code = 503 if status in ("critical", "stale") else 200
+        return JSONResponse(body, status_code=code, headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/models")
     def models(request: Request) -> Response:

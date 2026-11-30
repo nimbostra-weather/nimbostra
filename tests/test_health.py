@@ -1,9 +1,11 @@
-"""Tests for the freshness check, alerts, /v1/health and the deploy files."""
+"""Tests for the freshness and disk checks, alerts, /v1/health and the deploy files."""
 
 from __future__ import annotations
 
 import importlib
 import re
+import shutil
+from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,9 +15,32 @@ from fastapi.testclient import TestClient
 from test_point import RUN, make_store
 
 from api.app import Settings, create_app
-from ingest.health import check_freshness, configured_models, main, send_alert
+from ingest.health import (
+    DiskUsage,
+    check_disk,
+    check_freshness,
+    configured_models,
+    disk_thresholds,
+    main,
+    send_alert,
+)
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
+Usage = namedtuple("Usage", "total used free")
+
+
+@pytest.fixture(autouse=True)
+def _disk_never_full(monkeypatch):
+    """Keep the freshness tests independent of the test machine's disk."""
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda p: Usage(1000 * 10**9, 100 * 10**9, 900 * 10**9)
+    )
+
+
+def _fake_disk(monkeypatch, used_percent: float, total_gb: float = 1000):
+    used = int(total_gb * used_percent / 100 * 10**9)
+    total = int(total_gb * 10**9)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(total, used, total - used))
 
 
 def test_fresh_and_stale(tmp_path):
@@ -121,3 +146,82 @@ def test_deploy_files_hold_no_secret_or_address():
                 r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text.replace("127.0.0.1", "")
             ), path
             assert "API_KEY=" not in text and "APPLICATION_ID=" not in text, path
+
+
+def test_disk_levels(tmp_path, monkeypatch):
+    for percent, level in ((50, "ok"), (80, "warning"), (89.9, "warning"), (90, "critical")):
+        _fake_disk(monkeypatch, percent)
+        d = check_disk(tmp_path)
+        assert d.level == level and d.used_percent == pytest.approx(percent)
+        assert d.ok is (level == "ok")
+    assert "critique" in d.message() and "100.0 Go libres" in d.message()
+
+
+def test_disk_percent_matches_df():
+    # ext4 reserves blocks for root: used + free < total, df divides by used + free.
+    d = DiskUsage(total_bytes=1000, used_bytes=760, free_bytes=190)
+    assert d.used_percent == pytest.approx(80.0) and d.level == "warning"
+    assert DiskUsage(0, 0, 0).level == "critical"
+
+
+def test_disk_missing_path_uses_parent(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: seen.append(p) or Usage(10, 1, 9))
+    check_disk(tmp_path / "not" / "yet")
+    assert seen == [tmp_path]
+
+
+def test_disk_thresholds():
+    assert disk_thresholds({}) == (80.0, 90.0)
+    assert disk_thresholds({"DISK_WARN_PERCENT": "70", "DISK_CRIT_PERCENT": "85"}) == (70.0, 85.0)
+    assert disk_thresholds({"DISK_WARN_PERCENT": ""}) == (80.0, 90.0)
+    with pytest.raises(ValueError):
+        disk_thresholds({"DISK_WARN_PERCENT": "95", "DISK_CRIT_PERCENT": "90"})
+
+
+def test_cli_alerts_on_disk(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NIMBOSTRA_MODELS", "arome")
+    monkeypatch.delenv("DISK_WARN_PERCENT", raising=False)
+    monkeypatch.delenv("DISK_CRIT_PERCENT", raising=False)
+    sent = []
+    monkeypatch.setattr("ingest.health.send_alert", lambda text, url: sent.append(text))
+    make_store(tmp_path / "arome", datetime.now(UTC).replace(minute=0, second=0, microsecond=0))
+    assert main(["check", "--data", str(tmp_path), "--notify"]) == 0
+    assert "disque : 10.0 % utilisé" in capsys.readouterr().out and not sent
+    _fake_disk(monkeypatch, 85)
+    assert main(["check", "--data", str(tmp_path), "--notify"]) == 1
+    assert len(sent) == 1 and "disque : 85.0 %" in sent[0] and "arome" not in sent[0]
+
+
+def test_health_endpoint_disk(tmp_path, monkeypatch):
+    monkeypatch.delenv("ALERT_MAX_AGE_HOURS", raising=False)
+    monkeypatch.delenv("DISK_WARN_PERCENT", raising=False)
+    monkeypatch.delenv("DISK_CRIT_PERCENT", raising=False)
+    make_store(tmp_path / "arome", datetime.now(UTC) - timedelta(hours=2))
+    client = TestClient(create_app(Settings(data_dir=tmp_path)))
+    r = client.get("/v1/health")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+    assert r.json()["disk"] == {
+        "status": "ok",
+        "used_percent": 10.0,
+        "free_gb": 900.0,
+        "total_gb": 1000.0,
+        "warn_percent": 80.0,
+        "crit_percent": 90.0,
+    }
+    _fake_disk(monkeypatch, 82)
+    r = client.get("/v1/health")
+    assert r.status_code == 200 and r.json()["status"] == "warning"
+    _fake_disk(monkeypatch, 95)
+    r = client.get("/v1/health")
+    assert r.status_code == 503 and r.json()["status"] == "critical"
+    assert str(tmp_path) not in r.text
+
+
+def test_health_endpoint_stale_beats_disk_warning(tmp_path, monkeypatch):
+    _fake_disk(monkeypatch, 85)
+    client = TestClient(create_app(Settings(data_dir=tmp_path)))
+    r = client.get("/v1/health")
+    assert r.status_code == 503 and r.json()["status"] == "stale"
+    assert r.json()["disk"]["status"] == "warning"
