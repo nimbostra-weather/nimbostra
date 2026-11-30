@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import random
@@ -16,6 +17,7 @@ import zarr
 from ingest import arome_pe
 from ingest.arome_pe import (
     AROME_PE_VARIABLES,
+    FETCH_RUN_HOURS,
     RESOLUTION_FILE,
     CoverageKey,
     Resolution,
@@ -27,9 +29,11 @@ from ingest.arome_pe import (
     discover,
     download_run,
     latest_complete_runs,
+    latest_run_guess,
     offline_resolution,
     parse_capabilities,
     parse_coverage_id,
+    parse_hours,
     parse_members,
     parse_time_axis,
     prune,
@@ -244,6 +248,19 @@ def test_latest_complete_runs_ignores_runs_without_required_variables():
     ]
     runs = latest_complete_runs(keys + partial)
     assert runs == [RUN, datetime(2026, 11, 27, 3, tzinfo=UTC)]
+
+
+def test_latest_complete_runs_by_hour_and_discover_defaults_to_09z_21z():
+    keys = parse_capabilities(capabilities_xml((RUN_TXT, OLD_RUN_TXT)))
+    assert latest_complete_runs(keys, hours=(3,)) == [datetime(2026, 11, 27, 3, tzinfo=UTC)]
+    assert latest_complete_runs(keys, hours=(15, 21)) == []
+    assert FETCH_RUN_HOURS == (9, 21)
+    assert parse_hours("21,9") == (9, 21)
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_hours("12")
+    assert latest_run_guess(datetime(2026, 11, 30, 8, tzinfo=UTC), hours=(9, 21)) == datetime(
+        2026, 11, 29, 21, tzinfo=UTC
+    )
 
 
 def test_default_lead_times_depend_on_run_hour():
