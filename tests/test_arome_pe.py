@@ -658,3 +658,40 @@ def test_cli_fetch_with_outdated_saved_resolution(tmp_path, monkeypatch):
     assert saved.is_current() and "gust_u10" in saved.indicators
     assert wcs.count("GetCapabilities") == 1
     assert any("gust_u10" in str(p) for p in run_dir.rglob("*.grib2"))
+
+
+def test_convert_skips_a_converted_run_unless_forced(tmp_path):
+    res = resolve(parse_capabilities(capabilities_xml()), RUN)
+    run_dir = stage_run(tmp_path, res, [0], 1)
+    out = convert_run(run_dir, tmp_path / "zarr", decoder=fake_decoder, bbox=None)
+    marker = out / "marker"
+    marker.write_text("x")
+
+    def boom(*a, **k):
+        raise AssertionError("decoded again")
+
+    assert convert_run(run_dir, tmp_path / "zarr", decoder=boom, bbox=None) == out
+    assert marker.exists()
+    convert_run(run_dir, tmp_path / "zarr", decoder=fake_decoder, bbox=None, force=True)
+    assert not marker.exists()
+
+
+def test_cli_convert_prunes_raw_runs(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    for tag in ("20261126T09Z", "20261126T21Z", "20261127T09Z"):
+        (raw / tag).mkdir(parents=True)
+        (raw / tag / RESOLUTION_FILE).write_text("{}")
+    (raw / "capabilities.xml").write_text("<x/>")
+    seen = []
+    monkeypatch.setattr(arome_pe, "convert_run", lambda run_dir, out, **k: seen.append(run_dir))
+    argv = ["convert", "--raw", str(raw), "--out", str(tmp_path / "zarr"), "--keep-raw", "1"]
+    assert arome_pe.main(argv) == 0
+    assert [p.name for p in seen] == ["20261127T09Z"]
+    assert sorted(p.name for p in raw.iterdir()) == ["20261127T09Z", "capabilities.xml"]
+
+
+def test_cli_fetch_exits_0_while_the_run_is_not_published(tmp_path, monkeypatch):
+    wcs = FakeWcs(missing=lambda r: "PEARO024" in r.url.path)
+    monkeypatch.setattr(arome_pe, "_client", lambda args: make_client(wcs))
+    assert arome_pe.main(["fetch", "--raw", str(tmp_path)]) == 0
+    assert wcs.count("GetCoverage") == 2  # the two canaries only

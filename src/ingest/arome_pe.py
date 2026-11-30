@@ -906,9 +906,21 @@ def convert_run(
     keep: int | None = None,
     constants_file: Path | None = None,
     constants_reader=iter_grib_messages,
+    force: bool = False,
 ) -> Path:
+    """Write ``<out_dir>/<run>.zarr`` from the staged fields, then ``latest.json``.
+
+    A run already converted is skipped (the Zarr is published atomically, so an
+    existing one is complete) unless ``force``: rewriting it costs ~8 GB of writes.
+    """
     text = (raw_run_dir / RESOLUTION_FILE).read_text()
     resolution = Resolution.from_json(text)
+    out = out_dir / f"{run_tag(resolution.run)}.zarr"
+    if out.exists() and not force:
+        logger.info("%s already converted, skipped (--force to rewrite it)", out)
+        if keep is not None:
+            prune(out_dir, keep, suffix=".zarr")
+        return out
     meta = json.loads(text)
     plan = build_plan(resolution, meta.get("members"), meta.get("max_lead_hours"))
     store = RawStore(raw_run_dir)
@@ -918,7 +930,6 @@ def convert_run(
     elif constants_file is not None:
         logger.warning("constant fields file %s not found: no orography", constants_file)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{run_tag(resolution.run)}.zarr"
     var_attrs = {
         s.name: {
             "units": s.units,
@@ -1058,7 +1069,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--budget", type=int, default=14_000, help="max calls for one fetch")
     ap.add_argument("--offline", action="store_true", help="plan without any call")
-    ap.add_argument("--keep", type=int, help="runs to keep after convert")
+    ap.add_argument("--keep", type=int, help="Zarr runs to keep after convert")
+    ap.add_argument(
+        "--keep-raw",
+        type=int,
+        help="raw GRIB runs to keep after convert (~6 GB each; default: all)",
+    )
+    ap.add_argument("--force", action="store_true", help="convert: rewrite a converted run")
     ap.add_argument(
         "--constants",
         type=Path,
@@ -1093,7 +1110,18 @@ def main(argv: list[str] | None = None) -> int:
         if not runs:
             print("aucun run en attente", file=sys.stderr)
             return 1
-        print(convert_run(runs[-1], args.out, keep=args.keep, constants_file=args.constants))
+        print(
+            convert_run(
+                runs[-1],
+                args.out,
+                keep=args.keep,
+                constants_file=args.constants,
+                force=args.force,
+            )
+        )
+        if args.keep_raw is not None:
+            for p in prune(args.raw, args.keep_raw):
+                logger.info("raw run %s removed", p.name)
         return 0
 
     try:
@@ -1145,8 +1173,9 @@ def main(argv: list[str] | None = None) -> int:
         meta["max_lead_hours"] = args.max_lead
         _atomic_write(run_dir / RESOLUTION_FILE, json.dumps(meta, indent=2).encode())
         if args.members is None and args.max_lead is None and not canary(client, res, store):
-            print("run pas encore complet, rien téléchargé au-delà des 2 sondes", file=sys.stderr)
-            return 1
+            # Normal between two runs: a timer calls fetch until the run is out.
+            print("run pas encore publié en entier, rien téléchargé au-delà des 2 sondes")
+            return 0
         rep = download_run(client, plan, store, workers=args.workers, budget=args.budget)
         print(
             f"{rep.fetched} téléchargés, {rep.missing} absents, {rep.failed} en échec, "

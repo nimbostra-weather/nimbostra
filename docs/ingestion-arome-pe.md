@@ -143,6 +143,27 @@ $RAW_DIR/arome-pe/20261127T09Z/resolution.json
 Relancer `fetch` ne redemande ni `GetCapabilities` ni un champ déjà
 présent. Un champ en 404 est redemandé à la relance suivante.
 
+## Exploitation (lancement par un timer)
+
+- `fetch` sort en code 0 quand le run n'est pas encore publié en entier
+  (sondes en 404) : c'est le cas normal entre deux runs, sans alerte. Il
+  sort en 1 seulement sur un vrai problème (quota épuisé, champs en échec,
+  coupe-circuit) et en 2 sur une erreur d'authentification ou une variable
+  obligatoire introuvable. Sur un run déjà téléchargé, il ne fait aucun
+  appel de champ.
+- `convert` ignore un run déjà converti : le Zarr est publié de façon
+  atomique, donc s'il existe il est complet. `--force` le réécrit (environ
+  8 Go d'écriture).
+- `convert --keep N` garde les N derniers Zarr ; `--keep-raw N` garde les
+  N derniers dossiers de GRIB bruts (environ 6 Go chacun). Les fichiers de
+  cache (`capabilities.xml`, `time_axes.json`) sont conservés.
+- Fraîcheur : avec 2 runs par jour et ~6 h 40 de téléchargement, le dernier
+  run publié a jusqu'à ~24 h juste avant le suivant. Le seuil d'alerte de
+  `arome-pe` est donc d'au moins 26 h (`ALERT_MAX_AGE_HOURS_AROME_PE` pour
+  le changer). L'API ne sert pas encore `arome-pe` : elle ne lit que le
+  premier membre d'un ensemble, la lecture de tous les membres viendra avec
+  les clusters.
+
 ## Utilisation
 
 ```bash
@@ -151,7 +172,7 @@ python -m ingest.arome_pe plan --offline            # aucun appel
 python -m ingest.arome_pe check                     # 3 appels
 python -m ingest.arome_pe fetch --members 0 --max-lead 2   # essai réduit
 python -m ingest.arome_pe fetch                     # run complet
-python -m ingest.arome_pe convert --keep 2
+python -m ingest.arome_pe convert --keep 2 --keep-raw 1
 ```
 
 Sortie : `$DATA_DIR/arome-pe/20261127T09Z.zarr` (groupe `surface`,
