@@ -5,9 +5,11 @@ forecasts from IFS and AIFS" and "what's new at 0.1°", the ECMWF open data
 page, and listings of the AWS mirror, checked 2026-11-27):
 - the same files are served by ``https://data.ecmwf.int/forecasts`` (kept 2 to
   4 days, 500 to 2000 simultaneous connections for everyone) and by cloud
-  mirrors, among them AWS ``https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com``
-  (kept much longer); no key, no quota, but S3 answers ``503 SlowDown`` when
-  requests come too fast;
+  mirrors, Google ``https://storage.googleapis.com/ecmwf-open-data`` and AWS
+  ``https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com`` (kept much longer);
+  no key, no quota, but S3 answers ``503 SlowDown``, at times to almost every
+  request (2026-11-30): a source still throttled after the retries is dropped
+  for the rest of the run and the next one is used;
 - path ``{root}/{YYYYMMDD}/{HH}z/ifs/{0p25|0p1}/{stream}/{YYYYMMDDHH}0000-{step}h-{stream}-{type}[-sfc|-pl].grib2``;
   at 0.1° (since 2026-10-20, published ~2 h after 0.25°) surface and pressure
   fields are in separate ``-sfc`` and ``-pl`` files;
@@ -57,7 +59,10 @@ SOURCES = {
     "ecmwf": "https://data.ecmwf.int/forecasts",
     "google": "https://storage.googleapis.com/ecmwf-open-data",
 }
-DEFAULT_SOURCES = ("aws", "ecmwf")
+# Google first: on 2026-11-30 AWS answered 503 SlowDown to most GETs, even the
+# first one at 1 req/s and from several hosts, while Google served the same
+# files (200, Range, 404 for a missing file).
+DEFAULT_SOURCES = ("google", "aws", "ecmwf")
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, read=120.0)
 PACKAGE = "sfc"
 
@@ -252,6 +257,8 @@ class OpenDataClient:
         self.model = model
         self.http = http
         self.sources = [SOURCES.get(s, s).rstrip("/") for s in sources]
+        self.down: set[str] = set()  # sources dropped after persistent throttling
+        self._own_limiter = limiter is None
         self.limiter = limiter or RateLimiter(model.rate_per_second)
         self.retry = retry or RetryPolicy(max_attempts=6, base_delay=1.0, max_delay=60.0)
         self.workers = workers or model.workers
@@ -302,18 +309,39 @@ class OpenDataClient:
             raise OpenDataError(f"{what}: HTTP {status} {resp.text[:200]!r}")
         raise RetriesExhausted(f"{what}: {self.retry.max_attempts} attempts, last: {last}")
 
+    def active_sources(self) -> list[str]:
+        active = [b for b in self.sources if b not in self.down]
+        if not active:
+            raise OpenDataError(f"every source is throttled or failing: {', '.join(self.sources)}")
+        return active
+
+    def _drop(self, base: str, exc: Exception) -> None:
+        """Stop using a source that is still throttled after the retries."""
+        self.down.add(base)
+        logger.warning("%s: %s; source dropped for this run", base, exc)
+        if self._own_limiter:
+            # The pace was lowered for the throttling source, not for the next one.
+            self.limiter = RateLimiter(self.model.rate_per_second)
+
     # ----------------------------------------------------------------- run discovery
 
     def is_published(self, run: datetime) -> bool:
-        """True if the index of the run's last lead time exists on some source."""
+        """True if the index of the run's last lead time exists on a source.
+
+        A 404 asks the next source (a mirror may lag behind); a source that keeps
+        failing is dropped for the rest of the run, so it costs its retries once.
+        """
         last = self.model.steps(run)[-1]
-        for base in self.sources:
+        for base in self.active_sources():
             url = self.model.file_url(base, run, last).removesuffix(".grib2") + ".index"
             try:
                 self._get(url, what=f"{format_run(run)} +{last}h index")
                 return True
             except NotPublished:
+                logger.info("%s: %s not published", base, format_run(run))
                 continue
+            except RetriesExhausted as exc:
+                self._drop(base, exc)
             except OpenDataError as exc:
                 logger.warning("%s", exc)
         return False
@@ -331,13 +359,16 @@ class OpenDataClient:
     def fetch_step(self, run: datetime, step: int, dest: Path) -> tuple[int, int]:
         """Stage the wanted messages of one lead time. Returns (messages, bytes)."""
         errors = []
-        for base in self.sources:
+        for base in self.active_sources():
             try:
                 return self._fetch_step_from(base, run, step, dest)
+            except RetriesExhausted as exc:
+                errors.append(str(exc))
+                self._drop(base, exc)
             except OpenDataError as exc:
                 errors.append(str(exc))
                 logger.warning("%s", exc)
-        raise OpenDataError(" ; ".join(errors))
+        raise OpenDataError(" ; ".join(errors) or "no source left")
 
     def _fetch_step_from(self, base: str, run: datetime, step: int, dest: Path) -> tuple[int, int]:
         url = self.model.file_url(base, run, step)
@@ -444,7 +475,7 @@ def estimate(model: OpenDataModel, run: datetime) -> str:
 
 
 def env_sources(env: dict[str, str] | None = None) -> tuple[str, ...]:
-    """``ECMWF_SOURCES`` (comma-separated names or URLs), default aws then ecmwf."""
+    """``ECMWF_SOURCES`` (comma-separated names or URLs), default google, aws, ecmwf."""
     env = os.environ if env is None else env
     raw = env.get("ECMWF_SOURCES", "")
     names = tuple(s.strip() for s in raw.split(",") if s.strip())

@@ -76,7 +76,7 @@ def test_candidate_runs_are_the_nominal_hours_newest_first():
 
 
 def test_env_sources():
-    assert env_sources({}) == ("aws", "ecmwf")
+    assert env_sources({}) == ("google", "aws", "ecmwf")
     assert env_sources({"ECMWF_SOURCES": "ecmwf, google"}) == ("ecmwf", "google")
 
 
@@ -260,6 +260,29 @@ def test_fallback_source_serves_a_step_missing_on_the_first(tmp_path, short_mode
     assert all(u.startswith(ECMWF) for u, _ in ecmwf.requests)
     assert any("-6h-" in u for u, _ in ecmwf.requests)
     assert not any("-3h-" in u for u, _ in ecmwf.requests)
+
+
+def test_throttled_source_is_dropped_once_for_the_run(tmp_path, short_model):
+    # AWS answers 503 SlowDown to everything, as on 2026-11-30.
+    aws = FakeMirror(AWS, [0, 3, 6], slow_down=10**6)
+    google = FakeMirror(SOURCES["google"], [0, 3, 6])
+    client = make_client([aws, google], short_model)
+    now = datetime(2026, 11, 27, 11, tzinfo=UTC)
+    assert client.latest_published_run(now) == RUN
+    assert client.down == {AWS}
+    report = client.download_run(RUN, tmp_path)
+    assert report.complete
+    # AWS cost its retries once (discovery of the newest candidate), never again.
+    assert len(aws.requests) == client.retry.max_attempts
+    assert any("-6h-" in u for u, _ in google.requests)
+
+
+def test_every_source_down_is_an_error(short_model):
+    aws = FakeMirror(AWS, [0, 3, 6], slow_down=10**6)
+    client = make_client([aws], short_model)
+    assert not client.is_published(RUN)
+    with pytest.raises(OpenDataError, match="every source"):
+        client.is_published(RUN)
 
 
 def test_incomplete_run_has_no_manifest(tmp_path, short_model):
