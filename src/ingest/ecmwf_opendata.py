@@ -299,6 +299,8 @@ class DownloadReport:
     complete: bool = False
     # Optional fields missing from the source, with the lead times concerned.
     lacking: dict[str, list[int]] = field(default_factory=dict)
+    # Newer runs that could not be staged before this one (fallback).
+    newer_failed: list[datetime] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -526,17 +528,44 @@ class OpenDataClient:
     def fetch_latest(
         self, root: Path, now: datetime | None = None, max_candidates: int = 4
     ) -> DownloadReport:
-        """Stage the latest fully published run (no-op if already complete)."""
-        run = self.latest_published_run(now, max_candidates)
-        if run is None:
+        """Stage the latest fully published run (no-op if already complete).
+
+        When it cannot be staged, the previous published runs are tried, newest
+        first, down to the first one already complete: a broken run no longer
+        blocks ingestion until the next one is published (2026-11-30 18z,
+        without ``sf``, left IFS without a new run, and once it was published
+        the 12z was never tried again). The report is the one of the run staged
+        in the end, with ``newer_failed`` naming the runs that failed before
+        it; or, if none could be staged, the report of the newest attempt.
+        """
+        root = Path(root)
+        newest: DownloadReport | None = None
+        failed: list[datetime] = []
+        for run in candidate_runs(self.model, now or datetime.now(UTC), max_candidates):
+            if not self.is_published(run):
+                continue
+            stage = RunStage(root, run)
+            if stage.is_complete():
+                logger.info("%s %s already staged", self.model.name, format_run(run))
+                files = len(self.model.steps(run)) * (1 + len(self.model.extra))
+                report = DownloadReport(run=run, skipped=files, complete=True)
+            else:
+                report = self.download_run(run, root)
+            if report.complete:
+                report.newer_failed = failed
+                return report
+            newest = newest or report
+            failed.append(run)
+            logger.warning(
+                "%s %s incomplete (%d lead times failed), trying the previous run",
+                self.model.name,
+                format_run(run),
+                len(report.failed),
+            )
+        if newest is None:
             logger.info("%s: no published run among the last %d", self.model.name, max_candidates)
             return DownloadReport()
-        stage = RunStage(Path(root), run)
-        if stage.is_complete():
-            logger.info("%s %s already staged", self.model.name, format_run(run))
-            files = len(self.model.steps(run)) * (1 + len(self.model.extra))
-            return DownloadReport(run=run, skipped=files, complete=True)
-        return self.download_run(run, root)
+        return newest
 
 
 def candidate_runs(model: OpenDataModel, now: datetime, count: int) -> list[datetime]:

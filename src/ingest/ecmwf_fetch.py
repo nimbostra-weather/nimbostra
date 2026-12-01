@@ -9,8 +9,9 @@ Then convert with ``python -m ingest.mf_paquets_convert convert --model ifs``:
 the staging layout is the API Paquets one.
 
 No credentials. ``ECMWF_SOURCES`` (or ``--sources``) orders the mirrors,
-default ``ecmwf,google,aws``. Exit status: 0 complete or nothing new, 1 incomplete
-or failed download, 2 configuration.
+default ``ecmwf,google,aws``. Exit status: 0 complete or nothing new
+(possibly an older run, when the newest could not be staged: see the log), 1
+incomplete or failed download, 2 configuration.
 """
 
 from __future__ import annotations
@@ -113,6 +114,15 @@ def main(argv: list[str] | None = None) -> int:
         report.http_calls,
         report.throttled,
     )
+    if report.newer_failed:
+        # Exit 0 so that the conversion of the fallback run still happens; the
+        # freshness alert (health) reports a run that stays too old.
+        logger.warning(
+            "%s: fell back to %s, newer run(s) %s could not be staged",
+            model.name,
+            format_run(report.run),
+            ", ".join(format_run(r) for r in report.newer_failed),
+        )
     for name, steps in report.lacking.items():
         logger.warning(
             "%s %s: %s absent from the source at %d lead time(s) (+%d..+%d h), missing from the store there",

@@ -66,6 +66,13 @@ garde les deux derniers runs (~2,6 Go).
   initiale sur le suivant.
 - Chaque message reçu est vérifié (longueur, `GRIB` … `7777`) ; un message
   invalide est redemandé une fois.
+- Si le dernier run publié ne peut pas être récupéré, le client essaie les
+  runs précédents (les 4 derniers runs nominaux au plus), du plus récent au
+  plus ancien, et s'arrête au premier déjà complet. Le passage finit en
+  succès (la conversion du run de repli a lieu) avec un avertissement
+  « fell back to … » ; l'alerte de fraîcheur signale un run qui reste trop
+  vieux. Auparavant, une fois le 18z du 30/11 publié, le 12z n'était plus
+  jamais tenté.
 - Un champ hors de la distance des clusters (`2d`, `10fg`, `msl`, `sp`, `sf`)
   absent de l'index n'empêche plus le run : l'échéance est prise sans lui,
   avec un avertissement (une fois par champ) et un résumé en fin de
