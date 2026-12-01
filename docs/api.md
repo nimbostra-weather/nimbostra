@@ -8,7 +8,8 @@ uvicorn api.app:app --host 127.0.0.1 --port 8000
 
 `DATA_DIR` (environnement ou `.env`) désigne le dossier des Zarr publiés
 (`$DATA_DIR/<modèle>/latest.json`) ; `NIMBOSTRA_MODELS` la liste des modèles
-servis (`arome,arpege` par défaut, `ifs` pour ECMWF IFS, `ifs-ens` pour l'ensemble IFS, dont seul le contrôle, membre 0, est lu pour l'instant). La documentation interactive est servie sur
+servis (`arome,arpege` par défaut ; ajouter `ifs` pour ECMWF IFS, et les
+ensembles `ifs-ens` et `arome-pe`). La documentation interactive est servie sur
 `/v1/docs`, le schéma sur `/v1/openapi.json`. L'API est publique, sans clé
 et, pour l'instant, sans limite de débit (voir `docs/exploitation.md`).
 
@@ -18,17 +19,45 @@ et, pour l'instant, sans limite de débit (voir `docs/exploitation.md`).
 
 Modèles disponibles, run courant, emprise de la grille, échéances et
 variables stockées avec leur unité. `run` vaut `null` si aucun run n'est publié.
+`ensemble` dit si le modèle est un ensemble, `members` liste les numéros de
+membres du run (`[0]` pour un modèle déterministe).
 
-### `GET /v1/raw/{model}/point?lat=&lon=[&method=bilinear|nearest][&variables=t2m,u10]`
+### `GET /v1/raw/{model}/point?lat=&lon=[&method=bilinear|nearest][&variables=t2m,u10][&member=]`
 
 Valeurs stockées interpolées au point, **sans correction** : unités du Zarr
 (°C, %, m/s, mm par pas, hPa). `static.orog` donne l'altitude du modèle au point.
 
-### `GET /v1/forecast/point?lat=&lon=[&alt=][&model=arome|arpege|ifs]`
+### `GET /v1/forecast/point?lat=&lon=[&alt=][&model=arome|arpege|ifs|ifs-ens|arome-pe][&member=]`
 
 Prévision corrigée de l'altitude, avec les grandeurs dérivées décrites dans
 `docs/lecture-point.md`. `alt` (m) l'emporte sur le MNT, puis sur
 l'orographie du modèle ; `elevation.source` dit laquelle a servi.
+
+### Ensembles
+
+`ifs-ens` (51 membres : 0 = contrôle, 1 à 50 perturbés, 0,25°) et `arome-pe`
+(25 membres, 0 à 24, 0,025°) sont servis par les deux routes de point :
+
+- sans `member`, tous les membres : la réponse a une clé `members` (numéros,
+  dans l'ordre) et chaque `values` devient une liste par membre, chacune
+  alignée sur `times` ;
+- avec `member=N`, un seul membre, au même format qu'un modèle déterministe ;
+  un numéro absent du run renvoie `422`.
+
+La correction d'altitude et les grandeurs dérivées sont calculées membre par
+membre, avec la même altitude cible pour tous. Lecture d'un point IFS-ENS
+complet (51 membres × 53 échéances) : ~35 ms de lecture, ~13 ms de calcul,
+~245 Ko de JSON avant compression. Pas de moyenne ni de quantiles pour
+l'instant ; les clusters viendront plus tard.
+
+```json
+{
+  "model": "ifs-ens",
+  "members": [0, 1, 2],
+  "times": ["2026-11-30T00:00:00Z", "2026-11-30T03:00:00Z"],
+  "variables": {"temperature": {"units": "degC", "values": [[3.1, 2.8], [3.4, 2.6], [2.9, 3.0]]}}
+}
+```
 
 ## Format de réponse (point)
 
@@ -84,7 +113,7 @@ Une réponse servie depuis un cache (navigateur, `max-age=300`) garde le
 | Code | Cas |
 |------|-----|
 | 404 | modèle inconnu |
-| 422 | paramètre invalide, point hors du domaine du modèle, variable inconnue |
+| 422 | paramètre invalide, point hors du domaine du modèle, variable inconnue, membre absent du run |
 | 503 | aucun run publié pour ce modèle |
 
 ## Cache

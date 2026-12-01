@@ -68,11 +68,10 @@ rafales comprises), avec :
 
 ## Lecture et API
 
-`ifs-ens` est connu de l'API (attribution ECMWF). Tant que les ensembles ne
-sont pas exploités (tranche 3), `/v1/raw/ifs-ens/point` et
-`/v1/forecast/point?model=ifs-ens` ne lisent que le membre 0, c'est-à-dire le
-contrôle. Ne l'ajoute à `NIMBOSTRA_MODELS` que pour la surveillance et les
-essais.
+`ifs-ens` est servi par l'API (attribution ECMWF) une fois ajouté à
+`NIMBOSTRA_MODELS` : `/v1/raw/ifs-ens/point` et
+`/v1/forecast/point?model=ifs-ens` renvoient les 51 membres, ou un seul avec
+`member=` (0 = contrôle). Voir « Ensembles » dans `docs/api.md`.
 
 ## Commandes
 
