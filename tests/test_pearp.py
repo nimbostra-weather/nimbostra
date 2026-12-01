@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
+import time
 from datetime import UTC, datetime
 
 import httpx
@@ -299,6 +301,25 @@ def test_incomplete_run_is_not_published(tmp_path):
     assert not client.is_published(RUN)
     report = client.fetch_latest(tmp_path, now=datetime(2026, 11, 30, 13, tzinfo=UTC), candidates=1)
     assert report.run is None
+
+
+def test_download_run_logs_progress_not_requests(tmp_path, caplog):
+    server = FakeBucket(bucket())
+
+    def slow(request):
+        time.sleep(0.002)
+        return server(request)
+
+    client = make_client(slow, progress_seconds=0.01)
+    with caplog.at_level(logging.INFO, logger="ingest.pearp"):
+        report = client.download_run(RUN, tmp_path)
+    assert report.ok
+    progress = [r.getMessage() for r in caplog.records if "files done" in r.getMessage()]
+    assert progress, "no progress line"
+    assert re.search(
+        r"\d/3 files done, 0 failed, [\d.]+ GB read, \d+ requests \(\d+/s\)", progress[0]
+    )
+    assert client.bytes_read > sum(r.bytes_fetched for r in report.files)
 
 
 def test_throttling_is_retried(tmp_path):

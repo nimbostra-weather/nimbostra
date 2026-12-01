@@ -121,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # ~340 000 range requests per run: one INFO line each would flood the journal.
+    # Progress is logged by the client every minute instead (and per file).
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     if args.command == "calibrate":
         if args.file is None:
             ap.error("calibrate needs a local GRIB file")
