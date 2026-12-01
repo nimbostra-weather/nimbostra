@@ -88,6 +88,8 @@ DEFAULT_MAX_LEAD_HOURS = {3: 45, 9: 51, 15: 45, 21: 51}
 STEP_SECONDS = 3600
 GRAVITY = 9.80665
 RESOLUTION_FILE = "resolution.json"
+# Written by fetch once every planned field is staged: convert only reads such runs.
+FETCHED_FILE = "fetched.json"
 LATEST = "latest.json"
 _RUN_TAG = re.compile(r"^(\d{8}T\d{2}Z)$")
 
@@ -1104,12 +1106,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "convert":
-        runs = sorted(p for p in args.raw.iterdir() if (p / RESOLUTION_FILE).exists())
+        runs = sorted(
+            p
+            for p in args.raw.iterdir()
+            if (p / RESOLUTION_FILE).exists() and (p / FETCHED_FILE).exists()
+        )
         if args.run:
             runs = [p for p in runs if p.name == run_tag(args.run)]
         if not runs:
-            print("aucun run en attente", file=sys.stderr)
-            return 1
+            # Normal under a timer before the first complete fetch.
+            print("aucun run téléchargé en entier, rien à convertir")
+            return 0
         print(
             convert_run(
                 runs[-1],
@@ -1171,6 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
         # What this fetch covers, so that convert builds the same plan.
         meta["members"] = sorted({r.member for r in plan.fields})
         meta["max_lead_hours"] = args.max_lead
+        # A new fetch invalidates the previous "complete" mark until it succeeds.
+        (run_dir / FETCHED_FILE).unlink(missing_ok=True)
         _atomic_write(run_dir / RESOLUTION_FILE, json.dumps(meta, indent=2).encode())
         if args.members is None and args.max_lead is None and not canary(client, res, store):
             # Normal between two runs: a timer calls fetch until the run is out.
@@ -1182,7 +1191,13 @@ def main(argv: list[str] | None = None) -> int:
             f"{rep.http_calls} appels, {rep.throttled} réponses 429"
             + (f" ; arrêt : {rep.aborted}" if rep.aborted else "")
         )
-        return 0 if rep.ok else 1
+        if not rep.ok:
+            return 1
+        _atomic_write(
+            run_dir / FETCHED_FILE,
+            json.dumps({"fetched": rep.fetched, "missing": rep.missing}).encode(),
+        )
+        return 0
     except WcsAuthError as exc:
         print(f"authentification : {exc}", file=sys.stderr)
         return 2

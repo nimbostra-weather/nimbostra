@@ -151,9 +151,19 @@ présent. Un champ en 404 est redemandé à la relance suivante.
   coupe-circuit) et en 2 sur une erreur d'authentification ou une variable
   obligatoire introuvable. Sur un run déjà téléchargé, il ne fait aucun
   appel de champ.
+- `fetch` écrit `fetched.json` dans le dossier brut du run une fois tous
+  les champs prévus téléchargés. `convert` ne prend que les runs qui ont ce
+  fichier : sans lui, le passage du timer qui suit les deux sondes d'un run
+  pas encore publié convertirait un run presque vide, puis l'ignorerait
+  ensuite comme déjà converti. Sans run complet, `convert` sort en 0.
+  Un dossier brut téléchargé avant cette règle n'a pas `fetched.json` :
+  relancer `fetch --run <run>` l'écrit sans retélécharger.
 - `convert` ignore un run déjà converti : le Zarr est publié de façon
   atomique, donc s'il existe il est complet. `--force` le réécrit (environ
   8 Go d'écriture).
+- Unités : `deploy/systemd/nimbostra-arome-pe.service` et `.timer`, toutes
+  les 30 min ; systemd ne lance pas un deuxième passage pendant qu'un run
+  se télécharge.
 - `convert --keep N` garde les N derniers Zarr ; `--keep-raw N` garde les
   N derniers dossiers de GRIB bruts (environ 6 Go chacun). Les fichiers de
   cache (`capabilities.xml`, `time_axes.json`) sont conservés.

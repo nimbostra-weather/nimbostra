@@ -1,0 +1,12 @@
+# Every 30 minutes, shifted from the other models. While a run downloads
+# (hours), the service is still active and the timer does not start a second one.
+[Unit]
+Description=Nimbostra: AROME-PE ingestion every 30 minutes
+
+[Timer]
+OnCalendar=*:12/30
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -18,6 +18,7 @@ from ingest import arome_pe
 from ingest.arome_pe import (
     AROME_PE_VARIABLES,
     FETCH_RUN_HOURS,
+    FETCHED_FILE,
     RESOLUTION_FILE,
     CoverageKey,
     Resolution,
@@ -681,6 +682,7 @@ def test_cli_convert_prunes_raw_runs(tmp_path, monkeypatch):
     for tag in ("20261126T09Z", "20261126T21Z", "20261127T09Z"):
         (raw / tag).mkdir(parents=True)
         (raw / tag / RESOLUTION_FILE).write_text("{}")
+        (raw / tag / FETCHED_FILE).write_text("{}")
     (raw / "capabilities.xml").write_text("<x/>")
     seen = []
     monkeypatch.setattr(arome_pe, "convert_run", lambda run_dir, out, **k: seen.append(run_dir))
@@ -695,3 +697,36 @@ def test_cli_fetch_exits_0_while_the_run_is_not_published(tmp_path, monkeypatch)
     monkeypatch.setattr(arome_pe, "_client", lambda args: make_client(wcs))
     assert arome_pe.main(["fetch", "--raw", str(tmp_path)]) == 0
     assert wcs.count("GetCoverage") == 2  # the two canaries only
+
+
+def test_cli_convert_ignores_a_run_not_fully_fetched(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    for tag in ("20261126T21Z", "20261127T09Z"):
+        (raw / tag).mkdir(parents=True)
+        (raw / tag / RESOLUTION_FILE).write_text("{}")
+    (raw / "20261126T21Z" / FETCHED_FILE).write_text("{}")  # 09z: canaries only
+    seen = []
+    monkeypatch.setattr(arome_pe, "convert_run", lambda run_dir, out, **k: seen.append(run_dir))
+    assert arome_pe.main(["convert", "--raw", str(raw), "--out", str(tmp_path / "zarr")]) == 0
+    assert [p.name for p in seen] == ["20261126T21Z"]
+
+
+def test_cli_convert_exits_0_when_no_run_is_fully_fetched(tmp_path, monkeypatch):
+    raw = tmp_path / "raw"
+    (raw / "20261127T09Z").mkdir(parents=True)
+    (raw / "20261127T09Z" / RESOLUTION_FILE).write_text("{}")
+    monkeypatch.setattr(arome_pe, "convert_run", lambda *a, **k: pytest.fail("converted"))
+    assert arome_pe.main(["convert", "--raw", str(raw), "--out", str(tmp_path / "zarr")]) == 0
+
+
+def test_cli_fetch_marks_the_run_fetched_only_once_complete(tmp_path, monkeypatch):
+    wcs = FakeWcs(missing=lambda r: "PEARO024" in r.url.path)
+    monkeypatch.setattr(arome_pe, "_client", lambda args: make_client(wcs))
+    assert arome_pe.main(["fetch", "--raw", str(tmp_path)]) == 0
+    assert not list(tmp_path.glob(f"*/{FETCHED_FILE}"))
+
+    wcs = FakeWcs()
+    monkeypatch.setattr(arome_pe, "_client", lambda args: make_client(wcs))
+    argv = ["fetch", "--run", "20261127T09Z", "--members", "1", "--max-lead", "1"]
+    assert arome_pe.main([*argv, "--raw", str(tmp_path)]) == 0
+    assert (tmp_path / "20261127T09Z" / FETCHED_FILE).exists()
