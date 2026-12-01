@@ -104,8 +104,14 @@ member × time × lat × lon), découpé sur la France + ~100 km.
   `cape`, `sp`, `mslp` (hPa) et `orog`.
 - `rain` = `crr` + `lsrr`, `snow` = `csfwe` + `lsfwe` : les parties sont
   additionnées membre par membre puis converties en quantité par pas ; elles
-  ne sont pas stockées. `crr` et `lsrr` sont des taux (`kg m**-2 s**-1`)
-  cumulés depuis le début du run, donc des quantités en kg m⁻² (= mm).
+  ne sont pas stockées.
+- **Unité trompeuse** : eccodes annonce `crr` et `lsrr` en `kg m**-2 s**-1`
+  (ce sont les paramètres « taux de pluie »), mais Météo-France y code un
+  cumul depuis le début du run, donc une quantité en kg m⁻² (= mm). Vérifié
+  le 2026-12-01 sur le fichier +06 h du run 30/11 12z : `crr` du membre 0
+  atteint 34,4 (plage 0-6 h), impossible pour un taux en s⁻¹, et `csfwe`
+  4,5 kg m⁻². La conversion lit donc l'unité d'un cumul sans le `s-1`
+  (`accumulated_units`) et ne multiplie par aucune durée.
 - Pas de nébulosité totale (`tcc`) ni de vitesse de rafale : la lecture de
   point calcule la rafale à partir de ses composantes.
 - Orographie : le fichier `constant-eurat01.grib2` d'ARPEGE (même grille),
