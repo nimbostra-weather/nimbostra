@@ -7,10 +7,12 @@ Usage (from ``src``):
   python -m ingest.mf_paquets_convert convert --model arpege
   python -m ingest.mf_paquets_convert convert --model ifs   # staged by ingest.ecmwf_fetch
   python -m ingest.mf_paquets_convert convert --model ifs-ens
+  python -m ingest.mf_paquets_convert convert --model pearp  # staged by ingest.pearp_fetch
 
 Paths: ``$RAW_DIR/<model>`` (staged GRIB) and ``$DATA_DIR/<model>`` (Zarr stores).
 ``--constants`` (or ``<MODEL>_CONSTANTS``, e.g. ``ARPEGE_CONSTANTS``) names an
-optional GRIB file read for the model orography only.
+optional GRIB file read for the model orography only; PEARP falls back on
+``ARPEGE_CONSTANTS`` (same EURAT01 grid).
 Exit status: 0 done or nothing new, 1 conversion error.
 """
 
@@ -94,8 +96,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "inventory":
         return inventory(raw_root, profile.variables)
     constants = args.constants
-    if constants is None and os.environ.get(f"{args.model.upper()}_CONSTANTS"):
-        constants = Path(os.environ[f"{args.model.upper()}_CONSTANTS"])
+    if constants is None:
+        names = (f"{args.model.upper().replace('-', '_')}_CONSTANTS", *profile.constants_env)
+        found = next((os.environ[n] for n in names if os.environ.get(n)), None)
+        constants = Path(found) if found else None
     if constants is not None and not constants.is_file():
         logger.error("constants file %s not found", constants)
         return 1
@@ -115,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             constants=constants,
             attrs=profile.attrs,
             spatial_chunk=profile.spatial_chunk,
+            sums=profile.sums,
         )
     except (ValueError, OSError) as exc:
         logger.error("%s: %s", format_run(run), exc)

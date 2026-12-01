@@ -1,8 +1,8 @@
 # Ingestion PEARP (prévision d'ensemble ARPEGE, EURAT01 0,1°)
 
-Étape 1 de la chaîne PEARP : téléchargement **partiel** des fichiers publics,
-en ne gardant que les champs utiles. La conversion en Zarr ensemble vient dans
-la tranche suivante (profil `pearp` de `ingest.mf_paquets_zarr`).
+Chaîne PEARP en deux étapes : téléchargement **partiel** des fichiers publics,
+en ne gardant que les champs utiles (`ingest.pearp_fetch`), puis conversion en
+Zarr ensemble (profil `pearp` de `ingest.mf_paquets_zarr`).
 
 ## Choix
 
@@ -64,13 +64,13 @@ commande reprend là où elle s'était arrêtée (fichiers déjà écrits sauté
 | max_10efg, max_10nfg | 0.2.23 et 0.2.24, 103/10 m, maximum | sur le pas : 1 h jusqu'à +48 h, puis 3 h |
 | crr, lsrr | 0.1.76 et 0.1.77, sol, cumul depuis le run | pluie convective et grande échelle |
 | csfwe, lsfwe | 0.1.55 et 0.1.56, sol, cumul depuis le run | neige convective et grande échelle |
-| lcc, mcc, hcc | 0.6.3, 0.6.4, 0.6.5, sol | **codes à vérifier** |
+| lcc, mcc, hcc | 0.6.3, 0.6.4, 0.6.5, sol | |
 | sp, prmsl | 0.3.0 (sol) et 0.3.1 (niveau de la mer) | |
-| CAPE_INS | 0.7.6, sol | **code local Météo-France à vérifier** |
+| CAPE_INS | 0.7.6, sol | |
 
-Les codes viennent des tables WMO. Ceux des nébulosités et de la CAPE peuvent
-être des codes locaux Météo-France : les vérifier avec `calibrate` sur un
-fichier entier téléchargé à la main (voir ci-dessous) avant le premier `fetch`.
+Les codes viennent des tables WMO. `calibrate` les a confirmés le 2026-12-01
+sur le fichier +06 h du run 30/11 12z : les 16 champs sont trouvés pour les
+35 membres.
 
 ## Utilisation
 
@@ -88,6 +88,33 @@ python -m ingest.pearp_fetch fetch --keep 2
 signature lue par le parcours d'en-têtes et le champ retenu, puis dit si les
 16 champs sont trouvés pour les 35 membres. Codes de sortie de `fetch` : 0 si
 le run est complet ou s'il n'y a rien de nouveau, 1 sinon.
+
+## Conversion en Zarr
+
+`python -m ingest.mf_paquets_convert convert --model pearp --keep 2` écrit
+`$DATA_DIR/pearp/<run>.zarr` au format commun (groupe `surface`, dimensions
+member × time × lat × lon), découpé sur la France + ~100 km.
+
+- Membres 0 (contrôle) à 34, d'après la clé GRIB `number`. Chunks : 35 membres
+  × 67 échéances × 8 × 8 points, zstd.
+- Échéances : 0 à 48 h toutes les heures, puis toutes les 3 h jusqu'à 102 h.
+  Les cumuls et maxima « par pas » couvrent donc 3 h après +48 h.
+- Variables stockées : `t2m`, `r2`, `u10`, `v10`, `gust_u10`, `gust_v10`
+  (maximum sur le pas), `rain`, `snow` (mm par pas), `lcc`, `mcc`, `hcc` (%),
+  `cape`, `sp`, `mslp` (hPa) et `orog`.
+- `rain` = `crr` + `lsrr`, `snow` = `csfwe` + `lsfwe` : les parties sont
+  additionnées membre par membre puis converties en quantité par pas ; elles
+  ne sont pas stockées. `crr` et `lsrr` sont des taux (`kg m**-2 s**-1`)
+  cumulés depuis le début du run, donc des quantités en kg m⁻² (= mm).
+- Pas de nébulosité totale (`tcc`) ni de vitesse de rafale : la lecture de
+  point calcule la rafale à partir de ses composantes.
+- Orographie : le fichier `constant-eurat01.grib2` d'ARPEGE (même grille),
+  donné par `PEARP_CONSTANTS` ou, à défaut, `ARPEGE_CONSTANTS`.
+- Mémoire : ~190 Mo par paramètre GRIB, ~3 Go en tout pendant la conversion.
+
+Exploitation : `deploy/systemd/nimbostra-pearp.service` et `.timer` (toutes
+les 10 min, un seul run brut gardé), seuil d'alerte de fraîcheur 24 h ; voir
+`docs/exploitation.md`.
 
 ## Budget par run (estimation)
 

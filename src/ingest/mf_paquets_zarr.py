@@ -1,10 +1,12 @@
-"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°; ECMWF IFS 0.1°) into Zarr.
+"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°, PEARP; ECMWF IFS) into Zarr.
 
 Input: a complete staging directory written by ``ingest.meteofrance_paquets``
 (``<raw>/<run tag>/<package>/<time>.grib2`` plus ``manifest.json``). Each file
 holds many GRIB messages: one per parameter and lead time (AROME files hold one
 lead time, ARPEGE files a 12 h range). ``ingest.ecmwf_opendata`` stages ECMWF
-open data runs in the same layout (one ``sfc`` file per lead time).
+open data runs in the same layout (one ``sfc`` file per lead time), and
+``ingest.pearp`` the PEARP ensemble (one ``EURAT01`` file per lead time, all
+35 members).
 ``PROFILES`` gives, per model, the variable table, the packages read only for
 static fields and the source attributes of the store.
 
@@ -15,8 +17,10 @@ Output: ``<out>/<run tag>.zarr`` with one group ``surface``:
   variables, a variable missing at a lead time holds NaN there (ARPEGE: some
   fields become 3-hourly after +48 h);
 - one array per variable, dims (member, time, lat, lon), chunks of
-  1 x all lead times x 32 x 32 points, zstd; for ensembles (``ifs-ens``) all
-  members x all lead times x 8 x 8 points, members from the GRIB ``number``;
+  1 x all lead times x 32 x 32 points, zstd; for ensembles (``ifs-ens``,
+  ``pearp``) all members x all lead times x 8 x 8 points, members from the
+  GRIB ``number``; a variable may be the sum of several GRIB parameters
+  (``SumSpec``: PEARP rain = convective + large-scale);
 - ``orog`` (lat, lon): model orography (AROME SP3, or an optional constants
   file), for the altitude correction.
 
@@ -27,7 +31,8 @@ error rather than a silent mistake.
 
 Memory: the whole run is held in RAM before writing, about 400 MB per variable
 on the cropped AROME grid (52 lead times x ~1150 x 1700 float32), so ~6 GB in
-total; ARPEGE 0.1° needs ~8 MB per variable.
+total; ARPEGE 0.1° needs ~8 MB per variable, PEARP ~190 MB per GRIB parameter
+(35 members x 67 lead times x 116 x 171), ~3 GB in total.
 """
 
 from __future__ import annotations
@@ -212,6 +217,66 @@ IFS_VARIABLES: tuple[VarSpec, ...] = (
     VarSpec("orog", ("z",), "m", "static", type_of_level="surface", description="model orography"),
 )
 
+# PEARP (ARPEGE ensemble, EURAT01 0.1°) files staged by ``ingest.pearp``: only
+# the 16 fields of ``pearp.PEARP_FIELDS``, short names checked with
+# ``pearp_fetch calibrate`` on the real +6 h file of 2026-11-30 12z. Rain and
+# snow come in convective and large-scale parts, summed by ``PEARP_SUMS``. The
+# rain parts are rates (``kg m**-2 s**-1``) accumulated since the run start,
+# hence amounts in kg m-2. No total cloud cover and no gust speed (the reader
+# derives it from its components); the orography comes from the ARPEGE
+# constants file (same EURAT01 grid).
+PEARP_VARIABLES: tuple[VarSpec, ...] = (
+    VarSpec("t2m", ("2t",), "degC", "instant", "heightAboveGround", 2, "2 m temperature"),
+    VarSpec("r2", ("2r",), "%", "instant", "heightAboveGround", 2, "2 m relative humidity"),
+    VarSpec("u10", ("10u",), "m s-1", "instant", "heightAboveGround", 10, "10 m eastward wind"),
+    VarSpec("v10", ("10v",), "m s-1", "instant", "heightAboveGround", 10, "10 m northward wind"),
+    VarSpec(
+        "gust_u10",
+        ("10efg", "max_10efg"),
+        "m s-1",
+        "max",
+        "heightAboveGround",
+        10,
+        "10 m eastward gust component, max over the past step (1 h to +48 h, then 3 h)",
+    ),
+    VarSpec(
+        "gust_v10",
+        ("10nfg", "max_10nfg"),
+        "m s-1",
+        "max",
+        "heightAboveGround",
+        10,
+        "10 m northward gust component, max over the past step (1 h to +48 h, then 3 h)",
+    ),
+    VarSpec("rain_conv", ("crr",), "mm", "accum", description="convective rain per step"),
+    VarSpec("rain_ls", ("lsrr",), "mm", "accum", description="large-scale rain per step"),
+    VarSpec("snow_conv", ("csfwe",), "mm", "accum", description="convective snowfall per step"),
+    VarSpec("snow_ls", ("lsfwe",), "mm", "accum", description="large-scale snowfall per step"),
+    VarSpec("lcc", ("lcc",), "%", description="low cloud cover"),
+    VarSpec("mcc", ("mcc",), "%", description="medium cloud cover"),
+    VarSpec("hcc", ("hcc",), "%", description="high cloud cover"),
+    VarSpec("cape", ("CAPE_INS", "cape"), "J kg-1", description="convective available energy"),
+    VarSpec("sp", ("sp",), "hPa", type_of_level="surface", description="surface pressure"),
+    VarSpec("mslp", ("prmsl",), "hPa", description="mean sea level pressure"),
+    VarSpec("orog", ("orog", "h", "z"), "m", "static", description="model orography"),
+)
+
+
+@dataclass(frozen=True)
+class SumSpec:
+    """A stored variable that is the sum of other variables (its parts are not stored)."""
+
+    name: str
+    parts: tuple[str, ...]
+    description: str = ""
+
+
+PEARP_SUMS: tuple[SumSpec, ...] = (
+    SumSpec("rain", ("rain_conv", "rain_ls"), "liquid precipitation per step"),
+    SumSpec("snow", ("snow_conv", "snow_ls"), "snowfall (water equivalent) per step"),
+)
+PEARP_REQUIRED = frozenset({"t2m", "u10", "v10", "rain", "orog"})
+
 METEOFRANCE_ATTRS = {"source": "Météo-France", "license": "Licence Ouverte Etalab 2.0"}
 ECMWF_ATTRS = {
     "source": "ECMWF open data (https://www.ecmwf.int)",
@@ -231,6 +296,10 @@ class ConvertProfile:
     # Points per chunk side: 32 for deterministic models (1 member x all lead
     # times x 32 x 32), 8 for ensembles (all members x all lead times x 8 x 8).
     spatial_chunk: int = SPATIAL_CHUNK
+    sums: tuple[SumSpec, ...] = ()
+    # Environment variables naming the constants file, tried in order after
+    # ``<MODEL>_CONSTANTS`` (PEARP shares the ARPEGE EURAT01 grid).
+    constants_env: tuple[str, ...] = ()
 
 
 ENSEMBLE_CHUNK = 8
@@ -242,6 +311,14 @@ PROFILES: dict[str, ConvertProfile] = {
     # Members 1-50 from the GRIB ``number`` key, the control (``number`` 0) and
     # the orography from the ``control`` package.
     "ifs-ens": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS), spatial_chunk=ENSEMBLE_CHUNK),
+    # Members 0 (control) to 34 from the GRIB ``number`` key.
+    "pearp": ConvertProfile(
+        PEARP_VARIABLES,
+        required=PEARP_REQUIRED,
+        spatial_chunk=ENSEMBLE_CHUNK,
+        sums=PEARP_SUMS,
+        constants_env=("ARPEGE_CONSTANTS",),
+    ),
 }
 
 
@@ -274,6 +351,16 @@ _SAME_UNITS = {
     ("kg m-2", "mm"),
     ("m2 s-2", "J kg-1"),
 }
+
+
+def accumulated_units(grib_units: str) -> str:
+    """Unit of a rate accumulated over time: ``kg m-2 s-1`` summed over seconds is ``kg m-2``.
+
+    Météo-France encodes PEARP rain as the rate parameters (convective and
+    large-scale rain rate) with an accumulation since the run start.
+    """
+    norm = normalize_units(grib_units)
+    return norm[: -len(" s-1")] if norm.endswith(" s-1") else grib_units
 
 
 def convert_units(values: np.ndarray, grib_units: str, target: str) -> np.ndarray:
@@ -415,6 +502,7 @@ def convert_run(
     constants: Path | None = None,
     attrs: dict | None = None,
     spatial_chunk: int = SPATIAL_CHUNK,
+    sums: tuple[SumSpec, ...] = (),
 ) -> ConvertReport:
     """Build ``<out_root>/<run tag>.zarr`` from a complete staged run and publish it.
 
@@ -428,6 +516,10 @@ def convert_run(
     ``constants`` is an optional GRIB file read for static fields only (e.g.
     Météo-France ``constant-eurat01.grib2`` for the ARPEGE orography); a static
     field found there wins over one found in the packages.
+
+    ``sums`` replaces parts by their sum, member by member and lead time by
+    lead time (NaN when a part is missing), before the per-step conversion.
+    The parts must share kind and unit, and are not stored.
     """
     stage = RunStage(Path(raw_root), run)
     manifest = stage.read_manifest()
@@ -486,7 +578,8 @@ def convert_run(
                 raise ValueError(
                     f"{spec.name}: units changed from {prev_units!r} to {meta.units!r}"
                 )
-            values = convert_units(f.values.astype(np.float32, copy=False), meta.units, spec.units)
+            grib_units = accumulated_units(meta.units) if spec.kind == "accum" else meta.units
+            values = convert_units(f.values.astype(np.float32, copy=False), grib_units, spec.units)
             if spec.kind == "static":
                 static[spec.name] = values
             else:
@@ -503,6 +596,9 @@ def convert_run(
 
     if grid is None:
         raise ValueError(f"{stage.path}: no known variable in the run")
+    specs = {s.name: s for s in variables}
+    for total in sums:
+        specs[total.name] = _sum_parts(total, fields, specs, units_seen)
     absent = sorted(required - set(fields) - set(static))
     if absent:
         raise ValueError(
@@ -543,7 +639,6 @@ def convert_run(
         group = _create_surface_group(root, steps, grid, members)
         codec = ZstdCodec(level=ZSTD_LEVEL)
         chunk_ll = (min(spatial_chunk, shape[2]), min(spatial_chunk, shape[3]))
-        specs = {s.name: s for s in variables}
 
         for name, by_step in fields.items():
             spec = specs[name]
@@ -600,6 +695,31 @@ def convert_run(
 
     _publish(tmp, final)
     return report
+
+
+def _sum_parts(
+    total: SumSpec,
+    fields: dict[str, dict[tuple[int, int], np.ndarray]],
+    specs: dict[str, VarSpec],
+    units_seen: dict[str, str],
+) -> VarSpec:
+    """Replace the parts of ``total`` in ``fields`` by their sum; return the spec of the sum.
+
+    A part with no field at all leaves the sum absent (so a required sum
+    fails); a (member, lead time) missing in one part is left out of the sum.
+    """
+    parts = [specs[p] for p in total.parts]
+    first = parts[0]
+    if any(p.kind != first.kind or p.units != first.units for p in parts):
+        raise ValueError(f"{total.name}: parts {total.parts} differ in kind or unit")
+    spec = VarSpec(total.name, (), first.units, first.kind, description=total.description)
+    by_part = [fields.pop(p, None) for p in total.parts]
+    if any(b is None for b in by_part):
+        return spec
+    keys = set.intersection(*(set(b) for b in by_part))
+    fields[total.name] = {k: sum(b[k] for b in by_part) for k in sorted(keys)}
+    units_seen[total.name] = " + ".join(units_seen[p] for p in total.parts)
+    return spec
 
 
 def _var_attrs(spec: VarSpec, grib_units: str) -> dict:

@@ -1,0 +1,33 @@
+# Download the latest complete PEARP run (ARPEGE ensemble, 00z and 12z, 35 members)
+# by partial reads of the public meteofrance-pe bucket, then convert it to Zarr.
+# Both steps are no-ops when nothing new is published. ~11 GB and ~340 000 range
+# requests per run: only one staged run is kept.
+# Needs ARPEGE_CONSTANTS in .env for the orography (same EURAT01 grid as ARPEGE).
+# Paths and user are defaults: adapt them (see docs/exploitation.md).
+[Unit]
+Description=Nimbostra: PEARP ingestion (meteofrance-pe bucket -> Zarr)
+Wants=network-online.target
+After=network-online.target
+OnFailure=nimbostra-alert@%n.service
+
+[Service]
+Type=oneshot
+User=nimbostra
+Group=nimbostra
+WorkingDirectory=/opt/nimbostra/src
+EnvironmentFile=/opt/nimbostra/.env
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.pearp_fetch fetch --keep 1
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.mf_paquets_convert convert --model pearp --keep 2
+TimeoutStartSec=90min
+Nice=10
+IOSchedulingClass=idle
+# 16 GRIB parameters x 35 members x 67 lead times, cropped to France (~3 GB in float32).
+MemoryMax=6G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data/raw /data/zarr
+
+[Install]
+WantedBy=multi-user.target
