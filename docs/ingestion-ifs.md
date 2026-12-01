@@ -66,6 +66,15 @@ garde les deux derniers runs (~2,6 Go).
   initiale sur le suivant.
 - Chaque message reçu est vérifié (longueur, `GRIB` … `7777`) ; un message
   invalide est redemandé une fois.
+- Un champ hors de la distance des clusters (`2d`, `10fg`, `msl`, `sp`, `sf`)
+  absent de l'index n'empêche plus le run : l'échéance est prise sans lui,
+  avec un avertissement (une fois par champ) et un résumé en fin de
+  téléchargement ; la conversion le laisse vide (NaN, ou variable absente si
+  tout le run en manque). Le run 2026-11-30 18z (`oper`, 0,1° et 0,25°) est
+  arrivé sans `sf` à toutes les échéances, ce qui faisait échouer tout le
+  run ; sans neige, la lecture compte toute la précipitation en pluie. Les
+  champs de la distance (`2t`, `10u`, `10v`, `tp`, `tcc`, `lcc`) restent
+  obligatoires.
 - Relancer reprend là où on s'était arrêté : les échéances déjà présentes ne
   sont pas retéléchargées. Le manifeste n'est écrit que si toutes le sont.
 - Un run est jugé publié quand l'index de sa dernière échéance existe. Le

@@ -33,6 +33,7 @@ from ingest.ecmwf_opendata import (
     candidate_runs,
     env_sources,
     estimate,
+    lacking,
     parse_index,
     select,
 )
@@ -186,7 +187,15 @@ def step_messages(step: int) -> dict[str, bytes]:
 class FakeMirror:
     """Serves ``.grib2`` files (with Range) and their ``.index``, recording requests."""
 
-    def __init__(self, base: str, steps, *, slow_down: int = 0, missing: set[int] = frozenset()):
+    def __init__(
+        self,
+        base: str,
+        steps,
+        *,
+        slow_down: int = 0,
+        missing: set[int] = frozenset(),
+        drop: set[str] = frozenset(),
+    ):
         self.base = base
         self.files: dict[str, bytes] = {}
         self.indexes: dict[str, str] = {}
@@ -198,6 +207,8 @@ class FakeMirror:
             url = IFS_01.file_url(base, RUN, step)
             blob, lines = b"", []
             for param, msg in step_messages(step).items():
+                if param in drop:
+                    continue
                 lines.append(index_line(param, len(blob), len(msg)))
                 blob += msg
             self.files[url] = blob
@@ -710,3 +721,42 @@ def test_api_lists_ifs_ens_with_ecmwf_attribution():
 def test_ens_alert_threshold_covers_two_runs_a_day():
     assert max_age_for("ifs-ens", {}) == 24.0
     assert max_age_for("ifs-ens", {"ALERT_MAX_AGE_HOURS_IFS_ENS": "30"}) == 30.0
+
+
+# --------------------------------------------------------------------------- optional fields
+
+
+def test_select_tolerates_an_optional_field_missing():
+    recs = [IndexRecord(p, "sfc", i * 10, 10) for i, p in enumerate(IFS_01.params) if p != "sf"]
+    assert {r.param for r in select(recs, IFS_01, 24)} == set(IFS_01.params) - {"sf"}
+    assert lacking(recs, IFS_01, 24) == ["sf"]
+    # Absent at +0 h is normal for an accumulation: not reported.
+    z = IndexRecord("z", "sfc", 999, 10)
+    assert lacking([*recs, z], IFS_01, 0) == []
+    # The fields of the cluster distance stay required.
+    for name in ("2t", "10u", "10v", "tp", "tcc", "lcc"):
+        with pytest.raises(OpenDataError, match=name):
+            select([r for r in recs if r.param != name], IFS_01, 24)
+
+
+def test_run_without_snow_is_staged_and_converted(tmp_path, short_model, caplog):
+    # As the 2026-11-30 18z oper run: no sf at any lead time.
+    raw = tmp_path / "raw"
+    client = make_client([FakeMirror(AWS, [0, 3, 6], drop={"sf"})], short_model)
+    with caplog.at_level("WARNING", logger="ingest.ecmwf_opendata"):
+        report = client.download_run(RUN, raw)
+    assert report.ok and report.complete
+    assert report.lacking == {"sf": [3, 6]}
+    assert sum("sf absent" in r.getMessage() for r in caplog.records) == 1
+    profile = PROFILES["ifs"]
+    out = convert_run(
+        raw,
+        RUN,
+        tmp_path / "zarr",
+        variables=profile.variables,
+        static_packages=profile.static_packages,
+        required=profile.required,
+        bbox=None,
+        attrs=profile.attrs,
+    )
+    assert "snow" not in out.variables and "precip_total" in out.variables

@@ -113,6 +113,16 @@ def main(argv: list[str] | None = None) -> int:
         report.http_calls,
         report.throttled,
     )
+    for name, steps in report.lacking.items():
+        logger.warning(
+            "%s %s: %s absent from the source at %d lead time(s) (+%d..+%d h), missing from the store there",
+            model.name,
+            format_run(report.run),
+            name,
+            len(steps),
+            steps[0],
+            steps[-1],
+        )
     if args.keep and report.ok:
         for run in prune_runs(root, args.keep):
             logger.info("pruned %s", format_run(run))
