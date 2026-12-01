@@ -6,13 +6,13 @@ Routes:
 - ``GET /v1/forecast/point``: altitude-corrected forecast with derived quantities
   (one model, AROME by default; the multi-model clusters come later).
 
-Ensembles (``ifs-ens``, ``arome-pe``): both point routes return every member
+Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``): both point routes return every member
 (``members`` and one list of values per member) unless ``member=`` picks one;
 a deterministic model has the single member 0.
 
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
-(comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``).
+(comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``).
 Every response names its data sources in ``attribution``: the ECMWF CC BY 4.0
 terms require it for IFS. Endpoints are plain ``def``: FastAPI runs them in its
 thread pool, which suits the blocking Zarr reads.
@@ -96,6 +96,7 @@ KNOWN_MODELS = {
     "ifs": ModelInfo("ifs", "IFS (ECMWF)", "0.1°", provider="ecmwf"),
     "ifs-ens": ModelInfo("ifs-ens", "IFS-ENS (ECMWF)", "0.25°", provider="ecmwf", ensemble=True),
     "arome-pe": ModelInfo("arome-pe", "AROME-PE (Météo-France)", "0.025°", ensemble=True),
+    "pearp": ModelInfo("pearp", "PEARP (Météo-France)", "0.1°", ensemble=True),
 }
 
 
@@ -340,7 +341,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ] = None,
         model: Annotated[
             str,
-            Query(description="Modèle : arome, arpege, ifs, ou un ensemble (ifs-ens, arome-pe)"),
+            Query(
+                description="Modèle : arome, arpege, ifs, ou un ensemble (ifs-ens, arome-pe, pearp)"
+            ),
         ] = "arome",
         member: Member = None,
     ) -> Response:

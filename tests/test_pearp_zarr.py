@@ -61,6 +61,9 @@ def lead_messages(h: int, member: int, *, skip=()) -> list[bytes]:
         msgs["10efg"] = make_message(
             "10efg", full(8.0 + h), end_step=h, step_type="max", level=10, **hag
         )
+        msgs["10nfg"] = make_message(
+            "10nfg", full(0.0), end_step=h, step_type="max", level=10, **hag
+        )
         # Rain parts as rates accumulated since the run start (kg m-2 s-1 in eccodes).
         for short, scale in (("crr", 1.0), ("lsrr", 0.5), ("csfwe", 0.2), ("lsfwe", 0.1)):
             msgs[short] = make_message(
@@ -167,3 +170,28 @@ def test_cli_pearp_uses_arpege_constants(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "zarr" / "pearp" / "latest.json").read_text())["path"] == (
         store.name
     )
+
+
+def test_pearp_store_is_served_as_an_ensemble(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api.app import Settings, create_app
+
+    stage_pearp(tmp_path / "raw" / "pearp")
+    monkeypatch.setenv("ARPEGE_CONSTANTS", str(constants_file(tmp_path)))
+    argv = ["convert", "--model", "pearp", "--raw", str(tmp_path / "raw")]
+    assert cli_main([*argv, "--out", str(tmp_path / "zarr")]) == 0
+    client = TestClient(create_app(Settings(data_dir=tmp_path / "zarr", models=("pearp",))))
+
+    models = {m["name"]: m for m in client.get("/v1/models").json()["models"]}
+    assert models["pearp"]["ensemble"] is True
+    assert models["pearp"]["members"] == list(MEMBERS)
+    r = client.get("/v1/forecast/point", params={"lat": 45.2, "lon": 5.2, "model": "pearp"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["members"] == list(MEMBERS)
+    v = body["variables"]
+    # Rain 1.5 + snow 0.3 per mm of member scale at +1 h; gust from its components.
+    assert v["precipitation"]["values"][1][1] == pytest.approx(1.8 * 2, rel=1e-3)
+    assert v["wind_gust"]["values"][0][2] == pytest.approx(10.0, abs=1e-3)
+    assert "Météo-France" in body["attribution"]

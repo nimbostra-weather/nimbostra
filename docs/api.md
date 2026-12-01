@@ -9,7 +9,7 @@ uvicorn api.app:app --host 127.0.0.1 --port 8000
 `DATA_DIR` (environnement ou `.env`) désigne le dossier des Zarr publiés
 (`$DATA_DIR/<modèle>/latest.json`) ; `NIMBOSTRA_MODELS` la liste des modèles
 servis (`arome,arpege` par défaut ; ajouter `ifs` pour ECMWF IFS, et les
-ensembles `ifs-ens` et `arome-pe`). La documentation interactive est servie sur
+ensembles `ifs-ens`, `arome-pe` et `pearp`). La documentation interactive est servie sur
 `/v1/docs`, le schéma sur `/v1/openapi.json`. L'API est publique, sans clé
 et, pour l'instant, sans limite de débit (voir `docs/exploitation.md`).
 
@@ -27,7 +27,7 @@ membres du run (`[0]` pour un modèle déterministe).
 Valeurs stockées interpolées au point, **sans correction** : unités du Zarr
 (°C, %, m/s, mm par pas, hPa). `static.orog` donne l'altitude du modèle au point.
 
-### `GET /v1/forecast/point?lat=&lon=[&alt=][&model=arome|arpege|ifs|ifs-ens|arome-pe][&member=]`
+### `GET /v1/forecast/point?lat=&lon=[&alt=][&model=arome|arpege|ifs|ifs-ens|arome-pe|pearp][&member=]`
 
 Prévision corrigée de l'altitude, avec les grandeurs dérivées décrites dans
 `docs/lecture-point.md`. `alt` (m) l'emporte sur le MNT, puis sur
@@ -35,8 +35,8 @@ l'orographie du modèle ; `elevation.source` dit laquelle a servi.
 
 ### Ensembles
 
-`ifs-ens` (51 membres : 0 = contrôle, 1 à 50 perturbés, 0,25°) et `arome-pe`
-(25 membres, 0 à 24, 0,025°) sont servis par les deux routes de point :
+`ifs-ens` (51 membres : 0 = contrôle, 1 à 50 perturbés, 0,25°), `arome-pe`
+(25 membres, 0 à 24, 0,025°) et `pearp` (35 membres, 0 à 34, 0,1°) sont servis par les deux routes de point :
 
 - sans `member`, tous les membres : la réponse a une clé `members` (numéros,
   dans l'ordre) et chaque `values` devient une liste par membre, chacune
