@@ -22,6 +22,7 @@ from ingest.health import (
     configured_models,
     disk_thresholds,
     main,
+    max_age_for,
     send_alert,
 )
 
@@ -225,3 +226,9 @@ def test_health_endpoint_stale_beats_disk_warning(tmp_path, monkeypatch):
     r = client.get("/v1/health")
     assert r.status_code == 503 and r.json()["status"] == "stale"
     assert r.json()["disk"]["status"] == "warning"
+
+
+def test_arome_pe_alert_threshold():
+    assert max_age_for("arome-pe", {}) == 26.0
+    assert max_age_for("arome-pe", {"ALERT_MAX_AGE_HOURS": "30"}) == 30.0
+    assert max_age_for("arome-pe", {"ALERT_MAX_AGE_HOURS_AROME_PE": "20"}) == 20.0

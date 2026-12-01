@@ -9,7 +9,9 @@ marks the critical level. With ``--notify`` it sends one alert listing every
 problem.
 A model published later than that keeps a higher floor (IFS 0.1°: about 9.5 h
 after the run, every 6 h, so up to ~16 h old just before the next one);
-``ALERT_MAX_AGE_HOURS_<MODEL>`` (e.g. ``ALERT_MAX_AGE_HOURS_IFS``) overrides both.
+AROME-PE (2 runs a day, slow download) has a 26 h floor.
+``ALERT_MAX_AGE_HOURS_<MODEL>`` (e.g. ``ALERT_MAX_AGE_HOURS_IFS``,
+``ALERT_MAX_AGE_HOURS_AROME_PE``) overrides both.
 ``python -m ingest.health alert "<text>"`` only sends an alert (used by the
 systemd ``OnFailure=`` unit).
 
@@ -43,7 +45,9 @@ DEFAULT_DISK_WARN_PERCENT = 80.0
 DEFAULT_DISK_CRIT_PERCENT = 90.0
 GB = 1e9
 # Lowest threshold that does not raise false alerts for slowly published models.
-MIN_MAX_AGE_HOURS = {"ifs": 18.0, "ifs-ens": 24.0}
+# AROME-PE: 2 runs a day (09z, 21z) and ~6 h 40 of download at the quota seen in
+# 2026-11, so the published run is up to ~24 h old just before the next one.
+MIN_MAX_AGE_HOURS = {"ifs": 18.0, "ifs-ens": 24.0, "arome-pe": 26.0}
 
 
 def max_age_for(model: str, env: dict[str, str] | None = None) -> float:
