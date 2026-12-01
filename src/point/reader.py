@@ -1,4 +1,4 @@
-"""Read a forecast at one point from the published Zarr stores (AROME, ARPEGE).
+"""Read a forecast at one point from the published Zarr stores (one run per model).
 
 - ``RunStore`` finds the run to read (``latest.json``) and caches open groups.
 - ``read_raw`` interpolates every stored variable at (lat, lon): bilinear on the
@@ -8,7 +8,12 @@
   wind, gusts, dewpoint, wet-bulb, precipitation type, rain-snow limit
   estimate and apparent temperature.
 
-No GRIB is read here: only Zarr chunks (1 x all lead times x 32 x 32 points).
+Ensembles (IFS-ENS, AROME-PE): ``read_raw(..., member=None)`` reads every member,
+each series is then (member, time), and ``derive`` works member by member. A
+deterministic store has a single member 0, read by default.
+
+No GRIB is read here: only Zarr chunks (deterministic: 1 x all lead times x
+32 x 32 points; ensembles: all members x all lead times x 8 x 8 points).
 """
 
 from __future__ import annotations
@@ -163,12 +168,20 @@ class PointData:
     units: dict[str, str] = field(default_factory=dict)
     static: dict[str, float] = field(default_factory=dict)
     meta: dict[str, object] = field(default_factory=dict)
+    # Ensemble read: member numbers, series are then (member, time). None: one member.
+    members: list[int] | None = None
 
     def to_json(self) -> dict:
-        """Columnar JSON-ready dict; NaN become null."""
+        """Columnar JSON-ready dict; NaN become null.
 
-        def clean(a: Iterable) -> list:
-            return [None if (isinstance(x, float) and np.isnan(x)) else x for x in a]
+        For an ensemble read, ``members`` lists the member numbers and each
+        ``values`` is one list per member, in that order.
+        """
+
+        def clean(a) -> list:
+            if isinstance(a, list):
+                return [clean(x) for x in a]
+            return None if (isinstance(a, float) and np.isnan(a)) else a
 
         variables = {}
         for name, values in self.series.items():
@@ -177,6 +190,7 @@ class PointData:
             else:
                 values = clean(values.tolist())
             variables[name] = {"units": self.units.get(name, ""), "values": values}
+        members = {} if self.members is None else {"members": self.members}
         return {
             "model": self.model,
             "run": self.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -187,6 +201,7 @@ class PointData:
                 "nearest_lon": self.grid_lon,
             },
             **self.meta,
+            **members,
             "times": [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in self.times],
             "variables": variables,
             "attribution": "Source : Météo-France (Licence Ouverte Etalab 2.0)",
@@ -202,14 +217,30 @@ def read_raw(
     *,
     method: Method = "bilinear",
     variables: Iterable[str] | None = None,
+    member: int | None = 0,
 ) -> PointData:
-    """Interpolate the stored variables of one run at (lat, lon), without correction."""
+    """Interpolate the stored variables of one run at (lat, lon), without correction.
+
+    ``member`` is the member number to read (0: the deterministic run or an
+    ensemble's control), or None for every member: each series is then
+    (member, time) and ``members`` lists the numbers. An absent number raises
+    ``KeyError``.
+    """
     lats, lons = group["lat"][:], group["lon"][:]
     s = make_stencil(lats, lons, lat, lon, method)
     seconds = group["time"][:]
     times = [run + timedelta(seconds=int(x)) for x in seconds]
     wanted = set(variables) if variables is not None else None
+    numbers = [int(m) for m in group["member"][:]]
+    if member is None:
+        m_sel: slice | int = slice(None)
+    elif member in numbers:
+        m_sel = numbers.index(member)
+    else:
+        raise KeyError(f"unknown member {member} (members: {numbers[0]}..{numbers[-1]})")
     data = PointData(model, run, lat, lon, method, s.grid_lat, s.grid_lon, times)
+    if member is None:
+        data.members = numbers
     for name, arr in group.arrays():
         if name in ("lat", "lon", "time", "member"):
             continue
@@ -220,7 +251,7 @@ def read_raw(
             value = apply_stencil(arr[s.i : s.i + 2, s.j : s.j + 2], s)
             data.static[name] = float(value)
         elif dims == ("member", "time", "lat", "lon"):
-            block = arr[0, :, s.i : s.i + 2, s.j : s.j + 2]
+            block = arr[m_sel, :, s.i : s.i + 2, s.j : s.j + 2]
             data.series[name] = apply_stencil(block, s).astype(np.float32)
         else:
             continue
@@ -241,8 +272,11 @@ def derive(
     """Altitude-corrected forecast with derived quantities.
 
     Target elevation: ``elevation`` if given, else ``dem(lat, lon)``, else the
-    model orography (no correction).
+    model orography (no correction). An ensemble read is derived member by
+    member, the DEM being asked once.
     """
+    if raw.members is not None:
+        return _derive_members(raw, elevation=elevation, dem=dem)
     model_elev = raw.static.get("orog")
     if elevation is not None:
         target, source = float(elevation), "user"
@@ -296,9 +330,11 @@ def derive(
         put("feels_like", derived.feels_like(t, rh, wind), "degC")
     rain, snow, graupel = s.get("rain"), s.get("snow"), s.get("graupel")
     total = None
-    if "precip_total" in s:
-        # ARPEGE: total (all phases) and snow; rain is the remainder.
-        total = s["precip_total"]
+    # ARPEGE and IFS store ``precip_total``, AROME-PE ``precip``: the total of
+    # all phases, with the snow beside it; rain is the remainder.
+    stored_total = s.get("precip_total", s.get("precip"))
+    if stored_total is not None:
+        total = stored_total
         if rain is None:
             rain = derived.liquid_remainder(total, snow, graupel)
     elif rain is not None:
@@ -326,4 +362,50 @@ def derive(
         put("pressure_msl", s["mslp"], "hPa")
     if "cape" in s:
         put("cape", s["cape"], "J kg-1")
+    return out
+
+
+def _derive_members(
+    raw: PointData, *, elevation: float | None, dem: ElevationSource | None
+) -> PointData:
+    """``derive`` applied to each member of an ensemble read, series stacked (member, time)."""
+    members = raw.members or []
+    fixed: ElevationSource | None = None
+    if elevation is None and dem is not None:
+        value = dem(raw.lat, raw.lon)  # once for all members
+
+        def fixed(_lat: float, _lon: float) -> float | None:
+            return value
+
+    outs = []
+    for k in range(len(members)):
+        one = PointData(
+            raw.model,
+            raw.run,
+            raw.lat,
+            raw.lon,
+            raw.method,
+            raw.grid_lat,
+            raw.grid_lon,
+            raw.times,
+            series={n: v[k] for n, v in raw.series.items()},
+            units=raw.units,
+            static=raw.static,
+        )
+        outs.append(derive(one, elevation=elevation, dem=fixed))
+    first = outs[0]
+    out = PointData(
+        raw.model, raw.run, raw.lat, raw.lon, raw.method, raw.grid_lat, raw.grid_lon, raw.times
+    )
+    out.meta = first.meta
+    out.units = first.units
+    out.members = list(members)
+    for name, values in first.series.items():
+        if values.dtype == object:
+            stacked = np.empty((len(outs), values.size), dtype=object)
+            for k, o in enumerate(outs):
+                stacked[k] = o.series[name]
+            out.series[name] = stacked
+        else:
+            out.series[name] = np.stack([o.series[name] for o in outs])
     return out
