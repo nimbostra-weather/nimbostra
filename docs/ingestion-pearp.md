@@ -55,6 +55,11 @@ d'un en-tête en 23 ms (médiane), 108 ms (95e centile).
 Un 429 ou 503 ralentit tous les fils (×0,7) et met en pause ; relancer la
 commande reprend là où elle s'était arrêtée (fichiers déjà écrits sautés).
 
+Journal : une ligne par fichier terminé et, chaque minute, une ligne de
+progression (fichiers faits sur le total, Go lus, requêtes et débit en
+requêtes/s, réponses 429/503). Les requêtes HTTP une à une ne sont pas
+journalisées (`httpx` et `httpcore` au niveau WARNING).
+
 ## Champs retenus
 
 | Champ (eccodes) | Codes GRIB2 | Remarque |

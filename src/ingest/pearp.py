@@ -36,7 +36,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -241,6 +241,7 @@ class PearpClient:
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
         timeout: httpx.Timeout | float = DEFAULT_TIMEOUT,
+        progress_seconds: float = 60.0,
     ) -> None:
         self.http = http
         self.base = base.rstrip("/")
@@ -257,6 +258,9 @@ class PearpClient:
         self._lock = threading.Lock()
         self.http_calls = 0
         self.throttled = 0
+        self.bytes_read = 0
+        # A progress line every ``progress_seconds`` during ``download_run``.
+        self.progress_seconds = progress_seconds
 
     # ----------------------------------------------------------------- low level
 
@@ -277,6 +281,8 @@ class PearpClient:
             if status in (200, 206):
                 if headers and "Range" in headers and status != 206:
                     raise PearpError(f"{what}: Range ignored by the server")
+                with self._lock:
+                    self.bytes_read += len(resp.content)
                 return resp.content
             if status in (429, 503):
                 with self._lock:
@@ -433,6 +439,32 @@ class PearpClient:
 
     # ----------------------------------------------------------------- one run
 
+    def _log_progress(
+        self,
+        run: datetime,
+        report: DownloadReport,
+        total: int,
+        calls0: int,
+        bytes0: int,
+        t0: float,
+    ) -> None:
+        """One line instead of one log line per HTTP request (httpx is kept at WARNING)."""
+        elapsed = max(time.perf_counter() - t0, 1e-9)
+        calls = self.http_calls - calls0
+        logger.info(
+            "pearp %s: %d/%d files done, %d failed, %.2f GB read, %d requests (%.0f/s), "
+            "%d throttled, %.0f min",
+            format_run(run),
+            len(report.files),
+            total,
+            len(report.failed),
+            (self.bytes_read - bytes0) / 1e9,
+            calls,
+            calls / elapsed,
+            self.throttled,
+            elapsed / 60,
+        )
+
     def download_run(self, run: datetime, root: Path) -> DownloadReport:
         stage = RunStage(Path(root), run)
         report = DownloadReport(run=run)
@@ -446,29 +478,37 @@ class PearpClient:
                 report.failed.append((lead, "file not in the bucket listing"))
             else:
                 todo.append(lead)
+        bytes0, t0 = self.bytes_read, time.perf_counter()
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             futures = {
                 pool.submit(self.fetch_file, run, lead, stage, sizes[file_name(run, lead)]): lead
                 for lead in todo
             }
-            for fut in as_completed(futures):
-                lead = futures[fut]
-                try:
-                    fr = fut.result()
-                except PearpError as exc:
-                    report.failed.append((lead, str(exc)))
-                    logger.error("%s", exc)
-                    continue
-                report.files.append(fr)
-                logger.info(
-                    "+%dh: %d/%d messages, %.0f MB, %d requests, %.0f s",
-                    lead,
-                    fr.wanted,
-                    fr.messages,
-                    fr.bytes_fetched / 1e6,
-                    fr.requests,
-                    fr.seconds,
+            pending = set(futures)
+            while pending:
+                done, pending = wait(
+                    pending, timeout=self.progress_seconds, return_when=FIRST_COMPLETED
                 )
+                for fut in done:
+                    lead = futures[fut]
+                    try:
+                        fr = fut.result()
+                    except PearpError as exc:
+                        report.failed.append((lead, str(exc)))
+                        logger.error("%s", exc)
+                        continue
+                    report.files.append(fr)
+                    logger.info(
+                        "+%dh: %d/%d messages, %.0f MB, %d requests, %.0f s",
+                        lead,
+                        fr.wanted,
+                        fr.messages,
+                        fr.bytes_fetched / 1e6,
+                        fr.requests,
+                        fr.seconds,
+                    )
+                if not done:
+                    self._log_progress(run, report, len(todo), calls0, bytes0, t0)
         report.http_calls = self.http_calls - calls0
         report.throttled = self.throttled - throttled0
         done = all(
