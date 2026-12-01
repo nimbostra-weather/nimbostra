@@ -34,15 +34,19 @@ AROME (`$DATA_DIR/arome`) comme pour ARPEGE (`$DATA_DIR/arpege`) et IFS
 | dewpoint | °C | Magnus (Alduchov et Eskridge 1996) |
 | wet_bulb | °C | Stull (2011), précision ~1 °C |
 | wind_speed, wind_direction | m/s, ° | à partir de u10, v10 ; direction d'où vient le vent |
-| wind_gust | m/s | rafale `gust10` si le modèle la fournit (ARPEGE, IFS), sinon hypot des composantes (AROME) |
+| wind_gust | m/s | rafale `gust10` si le modèle la fournit (ARPEGE, IFS, IFS-ENS), sinon hypot des composantes (AROME, AROME-PE) |
 | feels_like | °C | refroidissement éolien (JAG/TI) si T ≤ 10 °C, indice de chaleur (Rothfusz) si T ≥ 27 °C et HR ≥ 40 % |
-| precipitation, rain, snow, graupel | mm par pas | AROME : somme des phases du modèle ; ARPEGE : `precip_total`, pluie `tirf` (à défaut total − neige) ; IFS : `precip_total`, neige `sf`, pluie = total − neige |
+| precipitation, rain, snow, graupel | mm par pas | AROME : somme des phases du modèle ; ARPEGE : `precip_total`, pluie `tirf` (à défaut total − neige) ; IFS, IFS-ENS : `precip_total`, neige `sf`, pluie = total − neige ; AROME-PE : `precip` (total), neige, pluie = total − neige |
 | precipitation_type | texte | phase ≥ 80 % du total, sinon `mixed` ; `none` sous 0,1 mm |
 | rain_snow_limit | m | **estimation** : altitude où le thermomètre mouillé atteint 1 °C, extrapolé à 6,5 K/km |
 | cloud_total | % | tcc, si le modèle la fournit |
 | cloud_l, cloud_m, cloud_h | % | lcc, mcc, hcc |
 | surface_pressure, pressure_msl | hPa | sp corrigée, prmsl |
 | cape | J/kg | |
+
+Ensembles (IFS-ENS, AROME-PE) : `read_raw(..., member=None)` lit tous les
+membres (séries membre × échéance) et `derive` calcule chaque membre à part,
+avec la même altitude cible (le MNT n'est interrogé qu'une fois).
 
 ## Limites connues
 

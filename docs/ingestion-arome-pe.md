@@ -189,3 +189,9 @@ Sortie : `$DATA_DIR/arome-pe/20261127T09Z.zarr` (groupe `surface`,
 dimensions `member, time, lat, lon`, chunks tous membres × toutes
 échéances × 8 × 8 points ; `orog` et `lsm` en `lat, lon`), puis `latest.json`.
 Mémoire : environ 1,6 Go par variable pendant la conversion.
+
+Lecture : ajouter `arome-pe` à `NIMBOSTRA_MODELS`, puis
+`/v1/raw/arome-pe/point` ou `/v1/forecast/point?model=arome-pe` (les
+25 membres, ou un seul avec `member=`). `precip` y est traité comme le total
+de toutes les phases ; la pluie est le reste après la neige. Voir
+« Ensembles » dans `docs/api.md`.

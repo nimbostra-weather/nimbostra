@@ -4,11 +4,15 @@ Routes:
 - ``GET /v1/models``: available models, their current run, grid extent and variables;
 - ``GET /v1/raw/{model}/point``: stored values interpolated at a point, no correction;
 - ``GET /v1/forecast/point``: altitude-corrected forecast with derived quantities
-  (one deterministic model, AROME by default; the multi-model clusters come later).
+  (one model, AROME by default; the multi-model clusters come later).
+
+Ensembles (``ifs-ens``, ``arome-pe``): both point routes return every member
+(``members`` and one list of values per member) unless ``member=`` picks one;
+a deterministic model has the single member 0.
 
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
-(comma-separated, default ``arome,arpege``; add ``ifs`` for ECMWF IFS).
+(comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``).
 Every response names its data sources in ``attribution``: the ECMWF CC BY 4.0
 terms require it for IFS. Endpoints are plain ``def``: FastAPI runs them in its
 thread pool, which suits the blocking Zarr reads.
@@ -63,6 +67,14 @@ ATTRIBUTIONS = {"meteofrance": METEOFRANCE_ATTRIBUTION, "ecmwf": ECMWF_ATTRIBUTI
 Lat = Annotated[float, Query(ge=-90, le=90, description="Latitude en degrés décimaux")]
 Lon = Annotated[float, Query(ge=-180, le=180, description="Longitude en degrés décimaux")]
 Method = Annotated[Literal["bilinear", "nearest"], Query(description="Interpolation")]
+Member = Annotated[
+    int | None,
+    Query(
+        ge=0,
+        description="Membre d'un ensemble (0 = contrôle) ; tous les membres par défaut. "
+        "Sans effet utile pour un modèle déterministe (membre 0 seul).",
+    ),
+]
 
 
 @dataclass(frozen=True)
@@ -71,6 +83,7 @@ class ModelInfo:
     label: str
     resolution: str
     provider: str = "meteofrance"
+    ensemble: bool = False
 
     def attribution(self, year: int | None = None) -> str:
         year = year or datetime.now(UTC).year
@@ -81,8 +94,8 @@ KNOWN_MODELS = {
     "arome": ModelInfo("arome", "AROME (Météo-France)", "0.01°"),
     "arpege": ModelInfo("arpege", "ARPEGE (Météo-France)", "0.1°"),
     "ifs": ModelInfo("ifs", "IFS (ECMWF)", "0.1°", provider="ecmwf"),
-    # Ensemble: point reads serve member 0 (the control) until ensembles reach the API.
-    "ifs-ens": ModelInfo("ifs-ens", "IFS-ENS (ECMWF)", "0.25°", provider="ecmwf"),
+    "ifs-ens": ModelInfo("ifs-ens", "IFS-ENS (ECMWF)", "0.25°", provider="ecmwf", ensemble=True),
+    "arome-pe": ModelInfo("arome-pe", "AROME-PE (Météo-France)", "0.025°", ensemble=True),
 }
 
 
@@ -164,6 +177,13 @@ def _cached(request: Request, body: dict, etag: str, timer: Timer) -> Response:
     return JSONResponse(body, headers=headers)
 
 
+def _member(model: str, member: int | None) -> int | None:
+    """Member to read: the one asked, else every member of an ensemble, else 0."""
+    if member is not None:
+        return member
+    return None if KNOWN_MODELS[model].ensemble else 0
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is None:
         load_dotenv()
@@ -236,6 +256,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "label": info.label,
                 "resolution": info.resolution,
                 "attribution": info.attribution(),
+                "ensemble": info.ensemble,
             }
             try:
                 run, group = open_latest(name)
@@ -255,6 +276,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "lon_max": round(float(lons[-1]), 4),
                     },
                     "lead_hours": [int(s) // 3600 for s in seconds],
+                    "members": [int(m) for m in group["member"][:]],
                     "variables": {
                         n: a.attrs.get("units", "")
                         for n, a in group.arrays()
@@ -278,15 +300,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         variables: Annotated[
             str | None, Query(description="Liste séparée par des virgules, ex. t2m,u10")
         ] = None,
+        member: Member = None,
     ) -> Response:
         timer = Timer()
         run, group = open_latest(model)
-        etag = _etag("raw", model, run, lat, lon, method, variables)
+        etag = _etag("raw", model, run, lat, lon, method, variables, member)
         if (hit := _not_modified(request, etag)) is not None:
             return hit
         wanted = [v for v in variables.split(",") if v] if variables else None
         try:
-            data = read_raw(group, model, run, lat, lon, method=method, variables=wanted)
+            data = read_raw(
+                group,
+                model,
+                run,
+                lat,
+                lon,
+                method=method,
+                variables=wanted,
+                member=_member(model, member),
+            )
         except OutOfDomain as exc:
             raise HTTPException(422, f"point hors du domaine de {model} : {exc}") from exc
         except KeyError as exc:
@@ -307,18 +339,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             Query(ge=-500, le=5000, description="Altitude du lieu en m (sinon MNT ou modèle)"),
         ] = None,
         model: Annotated[
-            str, Query(description="Modèle déterministe : arome, arpege ou ifs")
+            str,
+            Query(description="Modèle : arome, arpege, ifs, ou un ensemble (ifs-ens, arome-pe)"),
         ] = "arome",
+        member: Member = None,
     ) -> Response:
         timer = Timer()
         run, group = open_latest(model)
-        etag = _etag("forecast", model, run, lat, lon, alt)
+        etag = _etag("forecast", model, run, lat, lon, alt, member)
         if (hit := _not_modified(request, etag)) is not None:
             return hit
         try:
-            raw = read_raw(group, model, run, lat, lon)
+            raw = read_raw(group, model, run, lat, lon, member=_member(model, member))
         except OutOfDomain as exc:
             raise HTTPException(422, f"point hors du domaine de {model} : {exc}") from exc
+        except KeyError as exc:
+            raise HTTPException(422, str(exc.args[0])) from exc
         timer.step("read")
         forecast = derive(raw, elevation=alt, dem=settings.dem)
         timer.step("derive")
