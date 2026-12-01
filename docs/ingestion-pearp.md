@@ -105,13 +105,16 @@ member × time × lat × lon), découpé sur la France + ~100 km.
 - `rain` = `crr` + `lsrr`, `snow` = `csfwe` + `lsfwe` : les parties sont
   additionnées membre par membre puis converties en quantité par pas ; elles
   ne sont pas stockées.
-- **Unité trompeuse** : eccodes annonce `crr` et `lsrr` en `kg m**-2 s**-1`
-  (ce sont les paramètres « taux de pluie »), mais Météo-France y code un
-  cumul depuis le début du run, donc une quantité en kg m⁻² (= mm). Vérifié
-  le 2026-12-01 sur le fichier +06 h du run 30/11 12z : `crr` du membre 0
-  atteint 34,4 (plage 0-6 h), impossible pour un taux en s⁻¹, et `csfwe`
-  4,5 kg m⁻². La conversion lit donc l'unité d'un cumul sans le `s-1`
-  (`accumulated_units`) et ne multiplie par aucune durée.
+- **Unité trompeuse, à trancher** : eccodes annonce `crr` et `lsrr` en
+  `kg m**-2 s**-1` (ce sont les paramètres « taux de pluie »), avec un
+  traitement statistique « cumul » (type 1) sur la plage 0 à l'échéance. La
+  conversion suppose une quantité cumulée depuis le début du run, en kg m⁻²
+  (= mm) : elle lit l'unité sans le `s-1` (`accumulated_units`) et ne
+  multiplie par aucune durée. Le 2026-12-01, `crr` du membre 0 atteint 34,4
+  sur 0-6 h (run 30/11 12z) : cela écarte un taux par seconde, mais pas un
+  taux moyen en mm/h. Test décisif : `scripts/pearp_rain_units.py`
+  sur les fichiers +6 h et +12 h d'un même run (un cumul ne décroît jamais
+  d'une échéance à l'autre et sa moyenne double à peu près).
 - Pas de nébulosité totale (`tcc`) ni de vitesse de rafale : la lecture de
   point calcule la rafale à partir de ses composantes.
 - Orographie : le fichier `constant-eurat01.grib2` d'ARPEGE (même grille),
