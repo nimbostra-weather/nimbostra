@@ -221,10 +221,10 @@ IFS_VARIABLES: tuple[VarSpec, ...] = (
 # the 16 fields of ``pearp.PEARP_FIELDS``, short names checked with
 # ``pearp_fetch calibrate`` on the real +6 h file of 2026-11-30 12z. Rain and
 # snow come in convective and large-scale parts, summed by ``PEARP_SUMS``. The
-# rain parts are declared as rates (``kg m**-2 s**-1``) accumulated since the
-# run start, read as amounts in kg m-2. Member 0 of the +6 h file reaches 34.4
-# over 0-6 h: not a rate per second; a mean rate per hour is not ruled out yet
-# (see docs/ingestion-pearp.md, "Unité trompeuse"). No total cloud cover and no gust speed (the reader
+# rain parts are declared as rates (``kg m**-2 s**-1``) but hold the amount
+# accumulated since the run start, in kg m-2: checked on 2026-12-01 with
+# scripts/pearp_rain_units.py (domain mean x1.97 from +6 h to +12 h, no
+# decrease; see docs/ingestion-pearp.md, "Unité trompeuse"). No total cloud cover and no gust speed (the reader
 # derives it from its components); the orography comes from the ARPEGE
 # constants file (same EURAT01 grid).
 PEARP_VARIABLES: tuple[VarSpec, ...] = (
