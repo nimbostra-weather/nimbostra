@@ -66,6 +66,22 @@ garde les deux derniers runs (~2,6 Go).
   initiale sur le suivant.
 - Chaque message reçu est vérifié (longueur, `GRIB` … `7777`) ; un message
   invalide est redemandé une fois.
+- Si le dernier run publié ne peut pas être récupéré, le client essaie les
+  runs précédents (les 4 derniers runs nominaux au plus), du plus récent au
+  plus ancien, et s'arrête au premier déjà complet. Le passage finit en
+  succès (la conversion du run de repli a lieu) avec un avertissement
+  « fell back to … » ; l'alerte de fraîcheur signale un run qui reste trop
+  vieux. Auparavant, une fois le 18z du 30/11 publié, le 12z n'était plus
+  jamais tenté.
+- Un champ hors de la distance des clusters (`2d`, `10fg`, `msl`, `sp`, `sf`)
+  absent de l'index n'empêche plus le run : l'échéance est prise sans lui,
+  avec un avertissement (une fois par champ) et un résumé en fin de
+  téléchargement ; la conversion le laisse vide (NaN, ou variable absente si
+  tout le run en manque). Depuis le 2026-11-30, `sf` manque dans `oper`
+  (0,1° et 0,25°) : de +150 à +168 h pour le 12z, à toutes les échéances
+  pour le 18z, ce qui faisait échouer ces runs ; sans neige, la lecture compte toute la précipitation en pluie. Les
+  champs de la distance (`2t`, `10u`, `10v`, `tp`, `tcc`, `lcc`) restent
+  obligatoires.
 - Relancer reprend là où on s'était arrêté : les échéances déjà présentes ne
   sont pas retéléchargées. Le manifeste n'est écrit que si toutes le sont.
 - Un run est jugé publié quand l'index de sa dernière échéance existe. Le

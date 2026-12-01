@@ -33,6 +33,7 @@ from ingest.ecmwf_opendata import (
     candidate_runs,
     env_sources,
     estimate,
+    lacking,
     parse_index,
     select,
 )
@@ -186,18 +187,29 @@ def step_messages(step: int) -> dict[str, bytes]:
 class FakeMirror:
     """Serves ``.grib2`` files (with Range) and their ``.index``, recording requests."""
 
-    def __init__(self, base: str, steps, *, slow_down: int = 0, missing: set[int] = frozenset()):
+    def __init__(
+        self,
+        base: str,
+        steps,
+        *,
+        slow_down: int = 0,
+        missing: set[int] = frozenset(),
+        drop: set[str] = frozenset(),
+        runs=(RUN,),
+    ):
         self.base = base
         self.files: dict[str, bytes] = {}
         self.indexes: dict[str, str] = {}
         self.requests: list[tuple[str, str | None]] = []
         self.slow_down = slow_down
-        for step in steps:
+        for run, step in ((r, st) for r in runs for st in steps):
             if step in missing:
                 continue
-            url = IFS_01.file_url(base, RUN, step)
+            url = IFS_01.file_url(base, run, step)
             blob, lines = b"", []
             for param, msg in step_messages(step).items():
+                if param in drop:
+                    continue
                 lines.append(index_line(param, len(blob), len(msg)))
                 blob += msg
             self.files[url] = blob
@@ -710,3 +722,77 @@ def test_api_lists_ifs_ens_with_ecmwf_attribution():
 def test_ens_alert_threshold_covers_two_runs_a_day():
     assert max_age_for("ifs-ens", {}) == 24.0
     assert max_age_for("ifs-ens", {"ALERT_MAX_AGE_HOURS_IFS_ENS": "30"}) == 30.0
+
+
+# --------------------------------------------------------------------------- optional fields
+
+
+def test_select_tolerates_an_optional_field_missing():
+    recs = [IndexRecord(p, "sfc", i * 10, 10) for i, p in enumerate(IFS_01.params) if p != "sf"]
+    assert {r.param for r in select(recs, IFS_01, 24)} == set(IFS_01.params) - {"sf"}
+    assert lacking(recs, IFS_01, 24) == ["sf"]
+    # Absent at +0 h is normal for an accumulation: not reported.
+    z = IndexRecord("z", "sfc", 999, 10)
+    assert lacking([*recs, z], IFS_01, 0) == []
+    # The fields of the cluster distance stay required.
+    for name in ("2t", "10u", "10v", "tp", "tcc", "lcc"):
+        with pytest.raises(OpenDataError, match=name):
+            select([r for r in recs if r.param != name], IFS_01, 24)
+
+
+def test_run_without_snow_is_staged_and_converted(tmp_path, short_model, caplog):
+    # As the 2026-11-30 18z oper run: no sf at any lead time.
+    raw = tmp_path / "raw"
+    client = make_client([FakeMirror(AWS, [0, 3, 6], drop={"sf"})], short_model)
+    with caplog.at_level("WARNING", logger="ingest.ecmwf_opendata"):
+        report = client.download_run(RUN, raw)
+    assert report.ok and report.complete
+    assert report.lacking == {"sf": [3, 6]}
+    assert sum("sf absent" in r.getMessage() for r in caplog.records) == 1
+    profile = PROFILES["ifs"]
+    out = convert_run(
+        raw,
+        RUN,
+        tmp_path / "zarr",
+        variables=profile.variables,
+        static_packages=profile.static_packages,
+        required=profile.required,
+        bbox=None,
+        attrs=profile.attrs,
+    )
+    assert "snow" not in out.variables and "precip_total" in out.variables
+
+
+# --------------------------------------------------------------------------- fallback
+
+RUN_06 = datetime(2026, 11, 27, 6, tzinfo=UTC)
+NOW_06 = datetime(2026, 11, 27, 17, tzinfo=UTC)  # candidates 12z (absent), 06z, 00z, 18z
+
+
+def broken_06z(mirror: FakeMirror) -> FakeMirror:
+    """The 06z index at +3 h lacks the precipitation (a required field)."""
+    url = IFS_01.file_url(mirror.base, RUN_06, 3).removesuffix(".grib2") + ".index"
+    mirror.indexes[url] = "\n".join(
+        line for line in mirror.indexes[url].splitlines() if '"tp"' not in line
+    )
+    return mirror
+
+
+def test_broken_newest_run_falls_back_to_the_previous(tmp_path, short_model):
+    mirror = broken_06z(FakeMirror(AWS, [0, 3, 6], runs=(RUN, RUN_06)))
+    client = make_client([mirror], short_model)
+    report = client.fetch_latest(tmp_path, now=NOW_06)
+    assert report.run == RUN and report.complete and report.ok
+    assert report.newer_failed == [RUN_06]
+    assert staged_runs(tmp_path) == [RUN]
+    # Next tick: the 06z is tried again, the 00z is found staged, nothing older asked.
+    mirror.requests.clear()
+    again = client.fetch_latest(tmp_path, now=NOW_06)
+    assert again.run == RUN and again.fetched == 0 and again.newer_failed == [RUN_06]
+    assert not any("20261126" in u for u, _ in mirror.requests)
+
+
+def test_every_run_broken_reports_the_newest(tmp_path, short_model):
+    mirror = FakeMirror(AWS, [0, 3, 6], runs=(RUN, RUN_06), missing={3})
+    report = make_client([mirror], short_model).fetch_latest(tmp_path, now=NOW_06)
+    assert report.run == RUN_06 and not report.ok and not report.complete

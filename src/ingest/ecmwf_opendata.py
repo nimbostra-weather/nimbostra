@@ -82,6 +82,10 @@ class OpenDataModel:
     static_params: tuple[str, ...] = ()
     # Accumulations and maxima: may be absent at lead time 0.
     optional_at_zero: tuple[str, ...] = ()
+    # Fields a run may lack at any lead time: staged without them (with a
+    # warning), stored as NaN by the conversion. The whole 2026-11-30 18z oper
+    # run (0.1° and 0.25°) came without ``sf``, which failed every lead time.
+    optional: tuple[str, ...] = ()
     # Other index names of a parameter, by lead time range (e.g. the 3-hourly gust).
     aliases: tuple[tuple[str, str], ...] = ()
     run_hours: tuple[int, ...] = (0, 6, 12, 18)
@@ -130,6 +134,8 @@ class OpenDataModel:
 # stepRange 23-24 at +24 h), ``10fg3`` from +93 to +144 h (3 h: 93-96 at +96 h),
 # then ``10fg`` again over 6 h (144-150 at +150 h); checked 2026-11-30.
 IFS_PARAMS = ("2t", "2d", "10u", "10v", "10fg", "msl", "sp", "tp", "sf", "tcc", "lcc")
+# Outside the cluster distance (display only): a run lacking one is still used.
+IFS_OPTIONAL = ("2d", "10fg", "msl", "sp", "sf")
 IFS_01 = OpenDataModel(
     name="ifs",
     grid="0.1",
@@ -139,6 +145,7 @@ IFS_01 = OpenDataModel(
     params=IFS_PARAMS,
     static_params=("z",),
     optional_at_zero=("tp", "sf", "10fg"),
+    optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
 )
 # IFS ensemble at 0.25°, runs 00z and 12z (Lionel's choice, 2026-11-27): the 50
@@ -154,6 +161,7 @@ IFS_ENS_CONTROL = OpenDataModel(
     params=IFS_PARAMS,
     static_params=("z",),
     optional_at_zero=("tp", "sf", "10fg"),
+    optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
     package="control",
 )
@@ -165,6 +173,7 @@ IFS_ENS_025 = OpenDataModel(
     type="ef",
     params=IFS_PARAMS,
     optional_at_zero=("tp", "sf", "10fg"),
+    optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
     run_hours=(0, 12),
     # ~29 000 range requests per run; 40 req/s keeps it under ~15 min.
@@ -241,7 +250,7 @@ def select(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> l
     wanted = model.wanted(step)
     chosen = [r for r in records if r.levtype == "sfc" and model.canonical(r.param) in wanted]
     found = {model.canonical(r.param) for r in chosen}
-    optional = set(model.optional_at_zero) if step == 0 else set()
+    optional = set(model.optional) | (set(model.optional_at_zero) if step == 0 else set())
     missing = sorted(wanted - found - optional)
     if missing:
         raise OpenDataError(f"+{step}h: index lacks {missing}")
@@ -254,6 +263,13 @@ def select(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> l
     if short:
         raise OpenDataError(f"+{step}h: not {expected} member(s) for {short}")
     return sorted(chosen, key=lambda r: r.offset)
+
+
+def lacking(records: Sequence[IndexRecord], model: OpenDataModel, step: int) -> list[str]:
+    """Optional fields absent from the index at ``step`` (``select`` tolerates them)."""
+    found = {model.canonical(r.param) for r in records if r.levtype == "sfc"}
+    at_zero = set(model.optional_at_zero) if step == 0 else set()
+    return sorted(set(model.optional) - at_zero - found)
 
 
 def step_label(step: int) -> str:
@@ -281,6 +297,10 @@ class DownloadReport:
     throttled: int = 0
     failed: list[tuple[int, str]] = field(default_factory=list)
     complete: bool = False
+    # Optional fields missing from the source, with the lead times concerned.
+    lacking: dict[str, list[int]] = field(default_factory=dict)
+    # Newer runs that could not be staged before this one (fallback).
+    newer_failed: list[datetime] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -325,6 +345,7 @@ class OpenDataClient:
         self._lock = threading.Lock()
         self.http_calls = 0
         self.throttled = 0
+        self.lacking: dict[str, list[int]] = {}
 
     # ----------------------------------------------------------------- low level
 
@@ -442,7 +463,13 @@ class OpenDataClient:
         url = part.file_url(base, run, step)
         tag = f"{format_run(run)} {part.stream} +{step}h"
         index = self._get(url.removesuffix(".grib2") + ".index", what=f"{tag} index")
-        records = select(parse_index(index.decode()), part, step)
+        parsed = parse_index(index.decode())
+        records = select(parsed, part, step)
+        for name in lacking(parsed, part, step):
+            # Once per field and run at warning level: a field usually lacks everywhere.
+            log = logger.debug if name in self.lacking else logger.warning
+            log("%s: %s absent from the index, staged without it", tag, name)
+            self.lacking.setdefault(name, []).append(step)
 
         def fetch(rec: IndexRecord) -> bytes:
             rng = f"bytes={rec.offset}-{rec.offset + rec.length - 1}"
@@ -470,6 +497,7 @@ class OpenDataClient:
         stage = RunStage(Path(root), run)
         report = DownloadReport(run=run)
         calls0, throttled0 = self.http_calls, self.throttled
+        self.lacking = {}
         steps = self.model.steps(run)
         parts = (self.model, *self.model.extra)
         try:
@@ -491,6 +519,7 @@ class OpenDataClient:
         finally:
             report.http_calls = self.http_calls - calls0
             report.throttled = self.throttled - throttled0
+            report.lacking = {k: sorted(set(v)) for k, v in self.lacking.items()}
         if not report.failed:
             write_manifest(stage, self.model, steps)
             report.complete = True
@@ -499,17 +528,44 @@ class OpenDataClient:
     def fetch_latest(
         self, root: Path, now: datetime | None = None, max_candidates: int = 4
     ) -> DownloadReport:
-        """Stage the latest fully published run (no-op if already complete)."""
-        run = self.latest_published_run(now, max_candidates)
-        if run is None:
+        """Stage the latest fully published run (no-op if already complete).
+
+        When it cannot be staged, the previous published runs are tried, newest
+        first, down to the first one already complete: a broken run no longer
+        blocks ingestion until the next one is published (2026-11-30 18z,
+        without ``sf``, left IFS without a new run, and once it was published
+        the 12z was never tried again). The report is the one of the run staged
+        in the end, with ``newer_failed`` naming the runs that failed before
+        it; or, if none could be staged, the report of the newest attempt.
+        """
+        root = Path(root)
+        newest: DownloadReport | None = None
+        failed: list[datetime] = []
+        for run in candidate_runs(self.model, now or datetime.now(UTC), max_candidates):
+            if not self.is_published(run):
+                continue
+            stage = RunStage(root, run)
+            if stage.is_complete():
+                logger.info("%s %s already staged", self.model.name, format_run(run))
+                files = len(self.model.steps(run)) * (1 + len(self.model.extra))
+                report = DownloadReport(run=run, skipped=files, complete=True)
+            else:
+                report = self.download_run(run, root)
+            if report.complete:
+                report.newer_failed = failed
+                return report
+            newest = newest or report
+            failed.append(run)
+            logger.warning(
+                "%s %s incomplete (%d lead times failed), trying the previous run",
+                self.model.name,
+                format_run(run),
+                len(report.failed),
+            )
+        if newest is None:
             logger.info("%s: no published run among the last %d", self.model.name, max_candidates)
             return DownloadReport()
-        stage = RunStage(Path(root), run)
-        if stage.is_complete():
-            logger.info("%s %s already staged", self.model.name, format_run(run))
-            files = len(self.model.steps(run)) * (1 + len(self.model.extra))
-            return DownloadReport(run=run, skipped=files, complete=True)
-        return self.download_run(run, root)
+        return newest
 
 
 def candidate_runs(model: OpenDataModel, now: datetime, count: int) -> list[datetime]:
