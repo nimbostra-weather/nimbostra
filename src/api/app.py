@@ -81,6 +81,8 @@ KNOWN_MODELS = {
     "arome": ModelInfo("arome", "AROME (Météo-France)", "0.01°"),
     "arpege": ModelInfo("arpege", "ARPEGE (Météo-France)", "0.1°"),
     "ifs": ModelInfo("ifs", "IFS (ECMWF)", "0.1°", provider="ecmwf"),
+    # Ensemble: point reads serve member 0 (the control) until ensembles reach the API.
+    "ifs-ens": ModelInfo("ifs-ens", "IFS-ENS (ECMWF)", "0.25°", provider="ecmwf"),
 }
 
 

@@ -21,6 +21,10 @@ from api.app import KNOWN_MODELS, Settings, attribution, create_app
 from ingest.ecmwf_fetch import main as fetch_main
 from ingest.ecmwf_opendata import (
     IFS_01,
+    IFS_ENS_025,
+    IFS_ENS_CONTROL,
+    IFS_PARAMS,
+    MODELS,
     SOURCES,
     IndexRecord,
     NotPublished,
@@ -28,6 +32,8 @@ from ingest.ecmwf_opendata import (
     OpenDataError,
     candidate_runs,
     env_sources,
+    estimate,
+    lacking,
     parse_index,
     select,
 )
@@ -76,7 +82,7 @@ def test_candidate_runs_are_the_nominal_hours_newest_first():
 
 
 def test_env_sources():
-    assert env_sources({}) == ("google", "aws", "ecmwf")
+    assert env_sources({}) == ("ecmwf", "google", "aws")
     assert env_sources({"ECMWF_SOURCES": "ecmwf, google"}) == ("ecmwf", "google")
 
 
@@ -181,18 +187,29 @@ def step_messages(step: int) -> dict[str, bytes]:
 class FakeMirror:
     """Serves ``.grib2`` files (with Range) and their ``.index``, recording requests."""
 
-    def __init__(self, base: str, steps, *, slow_down: int = 0, missing: set[int] = frozenset()):
+    def __init__(
+        self,
+        base: str,
+        steps,
+        *,
+        slow_down: int = 0,
+        missing: set[int] = frozenset(),
+        drop: set[str] = frozenset(),
+        runs=(RUN,),
+    ):
         self.base = base
         self.files: dict[str, bytes] = {}
         self.indexes: dict[str, str] = {}
         self.requests: list[tuple[str, str | None]] = []
         self.slow_down = slow_down
-        for step in steps:
+        for run, step in ((r, st) for r in runs for st in steps):
             if step in missing:
                 continue
-            url = IFS_01.file_url(base, RUN, step)
+            url = IFS_01.file_url(base, run, step)
             blob, lines = b"", []
             for param, msg in step_messages(step).items():
+                if param in drop:
+                    continue
                 lines.append(index_line(param, len(blob), len(msg)))
                 blob += msg
             self.files[url] = blob
@@ -512,3 +529,270 @@ def test_three_hourly_gust_message_is_stored_as_gust10():
     # Keys of the real message at +96 h (run 2026-11-27 00z, paramId 228028).
     meta = MessageMeta("10fg3", "heightAboveGround", 10, "max", 96, "m s**-1")
     assert _match(meta, IFS_VARIABLES).name == "gust10"
+
+
+# --------------------------------------------------------------------------- ensemble (IFS-ENS)
+
+N_MEMBERS = 3
+
+
+def as_member(msg: bytes, number: int) -> bytes:
+    """The same message as perturbed member ``number`` (ensemble product template)."""
+    gid = eccodes.codes_new_from_message(msg)
+    try:
+        instant = eccodes.codes_get(gid, "stepType") == "instant"
+        eccodes.codes_set(gid, "productDefinitionTemplateNumber", 1 if instant else 11)
+        eccodes.codes_set(gid, "number", number)
+        return eccodes.codes_get_message(gid)
+    finally:
+        eccodes.codes_release(gid)
+
+
+def member_messages(step: int, number: int) -> dict[str, bytes]:
+    """Member ``number`` of one lead time: 2 m temperature shifted by the number, rain scaled."""
+    msgs = step_messages(step)
+    msgs.pop("z", None)  # enfo has no surface geopotential
+    msgs["2t"] = hag("2t", full(273.15 + step + number), step, 2)
+    msgs["tp"] = make_message(
+        "tp", full(CUM_TP[step] * (1 + number)), end_step=step, step_type="accum"
+    )
+    return {p: as_member(m, number) for p, m in msgs.items()}
+
+
+class FakeEnsMirror(FakeMirror):
+    """``enfo ef`` with members 1..N (``number`` in the index) and the ``oper fc`` control."""
+
+    def __init__(self, base: str, steps, *, members: int = N_MEMBERS, missing=frozenset()):
+        super().__init__(base, [])
+        for step in steps:
+            if step in missing:
+                continue
+            url = IFS_ENS_025.file_url(base, RUN, step)
+            blob, lines = b"", []
+            for n in range(1, members + 1):
+                for param, msg in member_messages(step, n).items():
+                    lines.append(index_line(param, len(blob), len(msg), number=str(n)))
+                    blob += msg
+            self.files[url] = blob
+            self.indexes[url.removesuffix(".grib2") + ".index"] = "\n".join(lines)
+            ctl = IFS_ENS_CONTROL.file_url(base, RUN, step)
+            blob, lines = b"", []
+            for param, msg in step_messages(step).items():
+                lines.append(index_line(param, len(blob), len(msg)))
+                blob += msg
+            self.files[ctl] = blob
+            self.indexes[ctl.removesuffix(".grib2") + ".index"] = "\n".join(lines)
+
+
+@pytest.fixture
+def short_ens():
+    from dataclasses import replace
+
+    return replace(IFS_ENS_025, members=N_MEMBERS, max_lead_hours=6)
+
+
+def test_ens_model_definition():
+    assert MODELS["ifs-ens"] is IFS_ENS_025
+    assert IFS_ENS_025.members == 50 and IFS_ENS_025.run_hours == (0, 12)
+    assert IFS_ENS_025.file_url(ECMWF, RUN, 24).endswith(
+        "/20261127/00z/ifs/0p25/enfo/20261127000000-24h-enfo-ef.grib2"
+    )
+    assert IFS_ENS_CONTROL.file_url(ECMWF, RUN, 24).endswith(
+        "/20261127/00z/ifs/0p25/oper/20261127000000-24h-oper-fc.grib2"
+    )
+    assert len(IFS_ENS_025.steps(RUN)) == 53
+    # 53 lead times x 11 parameters x (50 members + control), plus the orography.
+    assert "about 29734 messages" in estimate(IFS_ENS_025, RUN)
+
+
+def test_select_wants_every_member_once():
+    recs = [
+        IndexRecord(p, "sfc", 100 * n + i, 1, number=n)
+        for n in range(1, N_MEMBERS + 1)
+        for i, p in enumerate(IFS_PARAMS)
+    ]
+    from dataclasses import replace
+
+    model = replace(IFS_ENS_025, members=N_MEMBERS)
+    assert len(select(recs, model, 24)) == N_MEMBERS * len(IFS_PARAMS)
+    with pytest.raises(OpenDataError, match="not 3 member"):
+        select([r for r in recs if not (r.param == "2t" and r.number == 2)], model, 24)
+    with pytest.raises(OpenDataError, match="several"):
+        select([*recs, recs[0]], model, 24)
+
+
+def test_download_ens_run_stages_members_and_control(tmp_path, short_ens):
+    mirror = FakeEnsMirror(ECMWF, [0, 3, 6])
+    client = make_client([mirror], short_ens)
+    now = datetime(2026, 11, 27, 11, tzinfo=UTC)
+    assert client.latest_published_run(now) == RUN
+    report = client.download_run(RUN, tmp_path)
+    assert report.complete and report.fetched == 6
+    # 11 parameters x 3 lead times for each member and the control, plus z.
+    assert report.messages == (N_MEMBERS + 1) * 11 * 3 + 1
+    stage = RunStage(tmp_path, RUN)
+    manifest = stage.read_manifest()
+    assert manifest["model"] == "ifs-ens" and manifest["grid"] == "0.25"
+    assert manifest["packages"] == {
+        "members": ["000H", "003H", "006H"],
+        "control": ["000H", "003H", "006H"],
+    }
+    assert (stage.path / "members" / "003H.grib2").read_bytes().count(b"GRIB") == 33
+    assert client.download_run(RUN, tmp_path).skipped == 6
+
+
+def test_ens_run_with_a_missing_control_step_is_incomplete(tmp_path, short_ens):
+    mirror = FakeEnsMirror(ECMWF, [0, 3, 6])
+    del mirror.indexes[IFS_ENS_CONTROL.file_url(ECMWF, RUN, 3).removesuffix(".grib2") + ".index"]
+    report = make_client([mirror], short_ens).download_run(RUN, tmp_path)
+    assert not report.complete and [s for s, _ in report.failed] == [3]
+    assert staged_runs(tmp_path) == []
+
+
+def test_convert_ens_run(tmp_path, short_ens):
+    raw = tmp_path / "raw" / "ifs-ens"
+    make_client([FakeEnsMirror(ECMWF, [0, 3, 6])], short_ens).download_run(RUN, raw)
+    profile = PROFILES["ifs-ens"]
+    report = convert_run(
+        raw,
+        RUN,
+        tmp_path / "zarr",
+        variables=profile.variables,
+        static_packages=profile.static_packages,
+        required=profile.required,
+        bbox=None,
+        attrs=profile.attrs,
+        spatial_chunk=profile.spatial_chunk,
+    )
+    assert report.steps == [0, 3, 6] and not report.missing
+    root = zarr.open_group(str(report.path), mode="r")
+    assert root.attrs["model"] == "ifs-ens"
+    g = root["surface"]
+    assert list(g["member"][:]) == [0, 1, 2, 3]
+    t2m = g["t2m"]
+    assert t2m.shape == (N_MEMBERS + 1, 3, NJ, NI)
+    assert t2m.chunks == (N_MEMBERS + 1, 3, min(8, NJ), min(8, NI))
+    # Member 0 is the control; member n is shifted by n degrees.
+    assert t2m[:, 2, 0, 0] == pytest.approx([6.0, 7.0, 8.0, 9.0], abs=1e-3)
+    # Rain since the run start -> per step, member by member.
+    tp = g["precip_total"][:, :, 0, 0]
+    assert np.isnan(tp[:, 0]).all()
+    assert tp[0, 1:] == pytest.approx([2.0, 3.0], abs=1e-3)
+    assert tp[2, 1:] == pytest.approx([6.0, 9.0], abs=1e-3)
+    assert np.isnan(g["gust10"][:, 0, 0, 0]).all()
+    assert g["orog"][0, 0] == pytest.approx(500.0, abs=0.01)
+
+
+def test_convert_reports_a_member_missing_at_a_lead_time(tmp_path, short_ens):
+    raw = tmp_path / "raw" / "ifs-ens"
+    make_client([FakeEnsMirror(ECMWF, [0, 3, 6])], short_ens).download_run(RUN, raw)
+    # Drop member 2's temperature at +6 h from the staged file.
+    path = RunStage(raw, RUN).path / "members" / "006H.grib2"
+    kept = []
+    with path.open("rb") as f:
+        while (gid := eccodes.codes_grib_new_from_file(f)) is not None:
+            drop = (
+                eccodes.codes_get(gid, "shortName") == "2t"
+                and eccodes.codes_get(gid, "number") == 2
+            )
+            if not drop:
+                kept.append(eccodes.codes_get_message(gid))
+            eccodes.codes_release(gid)
+    path.write_bytes(b"".join(kept))
+    profile = PROFILES["ifs-ens"]
+    report = convert_run(
+        raw,
+        RUN,
+        tmp_path / "zarr",
+        variables=profile.variables,
+        required=frozenset(),
+        bbox=None,
+        attrs=profile.attrs,
+        spatial_chunk=profile.spatial_chunk,
+    )
+    assert report.missing == {"t2m": [6]}
+
+
+def test_api_lists_ifs_ens_with_ecmwf_attribution():
+    info = KNOWN_MODELS["ifs-ens"]
+    assert info.provider == "ecmwf" and info.resolution == "0.25°"
+    assert attribution(["ifs", "ifs-ens"]).count("ECMWF)") == 1
+
+
+def test_ens_alert_threshold_covers_two_runs_a_day():
+    assert max_age_for("ifs-ens", {}) == 24.0
+    assert max_age_for("ifs-ens", {"ALERT_MAX_AGE_HOURS_IFS_ENS": "30"}) == 30.0
+
+
+# --------------------------------------------------------------------------- optional fields
+
+
+def test_select_tolerates_an_optional_field_missing():
+    recs = [IndexRecord(p, "sfc", i * 10, 10) for i, p in enumerate(IFS_01.params) if p != "sf"]
+    assert {r.param for r in select(recs, IFS_01, 24)} == set(IFS_01.params) - {"sf"}
+    assert lacking(recs, IFS_01, 24) == ["sf"]
+    # Absent at +0 h is normal for an accumulation: not reported.
+    z = IndexRecord("z", "sfc", 999, 10)
+    assert lacking([*recs, z], IFS_01, 0) == []
+    # The fields of the cluster distance stay required.
+    for name in ("2t", "10u", "10v", "tp", "tcc", "lcc"):
+        with pytest.raises(OpenDataError, match=name):
+            select([r for r in recs if r.param != name], IFS_01, 24)
+
+
+def test_run_without_snow_is_staged_and_converted(tmp_path, short_model, caplog):
+    # As the 2026-11-30 18z oper run: no sf at any lead time.
+    raw = tmp_path / "raw"
+    client = make_client([FakeMirror(AWS, [0, 3, 6], drop={"sf"})], short_model)
+    with caplog.at_level("WARNING", logger="ingest.ecmwf_opendata"):
+        report = client.download_run(RUN, raw)
+    assert report.ok and report.complete
+    assert report.lacking == {"sf": [3, 6]}
+    assert sum("sf absent" in r.getMessage() for r in caplog.records) == 1
+    profile = PROFILES["ifs"]
+    out = convert_run(
+        raw,
+        RUN,
+        tmp_path / "zarr",
+        variables=profile.variables,
+        static_packages=profile.static_packages,
+        required=profile.required,
+        bbox=None,
+        attrs=profile.attrs,
+    )
+    assert "snow" not in out.variables and "precip_total" in out.variables
+
+
+# --------------------------------------------------------------------------- fallback
+
+RUN_06 = datetime(2026, 11, 27, 6, tzinfo=UTC)
+NOW_06 = datetime(2026, 11, 27, 17, tzinfo=UTC)  # candidates 12z (absent), 06z, 00z, 18z
+
+
+def broken_06z(mirror: FakeMirror) -> FakeMirror:
+    """The 06z index at +3 h lacks the precipitation (a required field)."""
+    url = IFS_01.file_url(mirror.base, RUN_06, 3).removesuffix(".grib2") + ".index"
+    mirror.indexes[url] = "\n".join(
+        line for line in mirror.indexes[url].splitlines() if '"tp"' not in line
+    )
+    return mirror
+
+
+def test_broken_newest_run_falls_back_to_the_previous(tmp_path, short_model):
+    mirror = broken_06z(FakeMirror(AWS, [0, 3, 6], runs=(RUN, RUN_06)))
+    client = make_client([mirror], short_model)
+    report = client.fetch_latest(tmp_path, now=NOW_06)
+    assert report.run == RUN and report.complete and report.ok
+    assert report.newer_failed == [RUN_06]
+    assert staged_runs(tmp_path) == [RUN]
+    # Next tick: the 06z is tried again, the 00z is found staged, nothing older asked.
+    mirror.requests.clear()
+    again = client.fetch_latest(tmp_path, now=NOW_06)
+    assert again.run == RUN and again.fetched == 0 and again.newer_failed == [RUN_06]
+    assert not any("20261126" in u for u, _ in mirror.requests)
+
+
+def test_every_run_broken_reports_the_newest(tmp_path, short_model):
+    mirror = FakeMirror(AWS, [0, 3, 6], runs=(RUN, RUN_06), missing={3})
+    report = make_client([mirror], short_model).fetch_latest(tmp_path, now=NOW_06)
+    assert report.run == RUN_06 and not report.ok and not report.complete

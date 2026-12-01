@@ -15,7 +15,8 @@ Output: ``<out>/<run tag>.zarr`` with one group ``surface``:
   variables, a variable missing at a lead time holds NaN there (ARPEGE: some
   fields become 3-hourly after +48 h);
 - one array per variable, dims (member, time, lat, lon), chunks of
-  1 x all lead times x 32 x 32 points, zstd;
+  1 x all lead times x 32 x 32 points, zstd; for ensembles (``ifs-ens``) all
+  members x all lead times x 8 x 8 points, members from the GRIB ``number``;
 - ``orog`` (lat, lon): model orography (AROME SP3, or an optional constants
   file), for the altitude correction.
 
@@ -227,12 +228,20 @@ class ConvertProfile:
     static_packages: frozenset[str] = frozenset()
     required: frozenset[str] = REQUIRED
     attrs: dict[str, str] = field(default_factory=lambda: dict(METEOFRANCE_ATTRS))
+    # Points per chunk side: 32 for deterministic models (1 member x all lead
+    # times x 32 x 32), 8 for ensembles (all members x all lead times x 8 x 8).
+    spatial_chunk: int = SPATIAL_CHUNK
 
+
+ENSEMBLE_CHUNK = 8
 
 PROFILES: dict[str, ConvertProfile] = {
     "arome": ConvertProfile(AROME_VARIABLES, STATIC_PACKAGES),
     "arpege": ConvertProfile(ARPEGE_VARIABLES),
     "ifs": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS)),
+    # Members 1-50 from the GRIB ``number`` key, the control (``number`` 0) and
+    # the orography from the ``control`` package.
+    "ifs-ens": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS), spatial_chunk=ENSEMBLE_CHUNK),
 }
 
 
@@ -313,6 +322,7 @@ class MessageMeta:
     end_step: int  # hours
     units: str
     name: str = ""
+    number: int = 0  # ensemble member (GRIB ``number``), 0 for a control or deterministic run
 
     @property
     def key(self) -> str:
@@ -367,6 +377,7 @@ def _meta(eccodes, gid) -> MessageMeta:
         end_step=end_step,
         units=get("units"),
         name=get("name"),
+        number=int(get("number", "0") or 0),
     )
 
 
@@ -403,8 +414,14 @@ def convert_run(
     required: frozenset[str] = REQUIRED,
     constants: Path | None = None,
     attrs: dict | None = None,
+    spatial_chunk: int = SPATIAL_CHUNK,
 ) -> ConvertReport:
     """Build ``<out_root>/<run tag>.zarr`` from a complete staged run and publish it.
+
+    Ensembles: each message goes to the member of its GRIB ``number`` (0 for a
+    deterministic run or a control forecast); the ``member`` axis holds every
+    number found. Chunks are all members x all lead times x ``spatial_chunk``
+    squared points.
 
     Packages in ``static_packages`` only provide static fields (orography): SP3
     also carries other parameters that must not override SP1/SP2 fields.
@@ -430,8 +447,8 @@ def convert_run(
     time_specs = tuple(v for v in variables if v.kind != "static")
     static_specs = tuple(v for v in variables if v.kind == "static")
 
-    # Pass over every file, collecting fields per (variable, lead hour).
-    fields: dict[str, dict[int, np.ndarray]] = {}
+    # Pass over every file, collecting fields per variable and (member, lead hour).
+    fields: dict[str, dict[tuple[int, int], np.ndarray]] = {}
     static: dict[str, np.ndarray] = {}
     units_seen: dict[str, str] = {}
     unknown: dict[str, int] = {}
@@ -474,11 +491,14 @@ def convert_run(
                 static[spec.name] = values
             else:
                 by_step = fields.setdefault(spec.name, {})
-                if meta.end_step in by_step:
+                key = (meta.number, meta.end_step)
+                if key in by_step:
                     logger.warning(
-                        "%s: duplicate field at +%dh, keeping the last", spec.name, meta.end_step
+                        "%s: duplicate field for member %d at +%dh, keeping the last",
+                        spec.name,
+                        *key,
                     )
-                by_step[meta.end_step] = values
+                by_step[key] = values
             n_fields += 1
 
     if grid is None:
@@ -491,9 +511,11 @@ def convert_run(
         )
 
     # Lead times: every hour seen in any instant field, plus 0 if any file has it.
-    steps = np.array(sorted({h for by_step in fields.values() for h in by_step}), dtype=np.int32)
+    steps = np.array(sorted({h for by_step in fields.values() for _, h in by_step}), dtype=np.int32)
     t_idx = {int(h): i for i, h in enumerate(steps)}
-    shape = (steps.size, grid[0].size, grid[1].size)
+    members = sorted({m for by_step in fields.values() for m, _ in by_step})
+    m_idx = {m: i for i, m in enumerate(members)}
+    shape = (len(members), steps.size, grid[0].size, grid[1].size)
 
     out_root = Path(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -518,36 +540,38 @@ def convert_run(
                 **(attrs or {}),
             }
         )
-        group = _create_surface_group(root, steps, grid)
+        group = _create_surface_group(root, steps, grid, members)
         codec = ZstdCodec(level=ZSTD_LEVEL)
-        chunk_ll = (min(SPATIAL_CHUNK, shape[1]), min(SPATIAL_CHUNK, shape[2]))
+        chunk_ll = (min(spatial_chunk, shape[2]), min(spatial_chunk, shape[3]))
         specs = {s.name: s for s in variables}
 
         for name, by_step in fields.items():
             spec = specs[name]
             data = np.full(shape, np.nan, dtype=np.float32)
-            for h, values in by_step.items():
-                data[t_idx[h]] = values
+            for (m, h), values in by_step.items():
+                data[m_idx[m], t_idx[h]] = values
             by_step.clear()  # release per-step arrays as we go
             if spec.kind == "accum":
-                data = per_step(data, steps)
+                for i in range(len(members)):
+                    data[i] = per_step(data[i], steps)
             elif spec.kind == "max" and 0 in t_idx:
                 # A maximum over an empty period: IFS writes 0 at +0 h, store "no value".
-                data[t_idx[0]] = np.nan
+                data[:, t_idx[0]] = np.nan
             expected = [int(h) for h in steps if not (spec.kind in ("accum", "max") and h == 0)]
-            gaps = [h for h in expected if np.isnan(data[t_idx[h]]).all()]
+            # A lead time is a gap when one member at least has no value anywhere.
+            gaps = [h for h in expected if np.isnan(data[:, t_idx[h]]).all(axis=(1, 2)).any()]
             if gaps:
                 report.missing[name] = gaps
             arr = group.create_array(
                 name,
-                shape=(1, *shape),
+                shape=shape,
                 dtype="float32",
-                chunks=(1, shape[0], *chunk_ll),
+                chunks=(shape[0], shape[1], *chunk_ll),
                 fill_value=np.nan,
                 compressors=codec,
                 dimension_names=["member", "time", "lat", "lon"],
             )
-            arr[0] = data
+            arr[...] = data
             arr.attrs.update(_var_attrs(spec, units_seen[name]))
             report.variables.append(name)
             del data
@@ -590,11 +614,14 @@ def _var_attrs(spec: VarSpec, grib_units: str) -> dict:
 
 
 def _create_surface_group(
-    root: zarr.Group, steps: np.ndarray, grid: tuple[np.ndarray, np.ndarray]
+    root: zarr.Group,
+    steps: np.ndarray,
+    grid: tuple[np.ndarray, np.ndarray],
+    members: list[int] | None = None,
 ) -> zarr.Group:
     g = root.create_group("surface")
     coords = [
-        ("member", np.zeros(1, dtype="int16"), {}),
+        ("member", np.asarray(members or [0], dtype="int16"), {}),
         ("time", (steps.astype("int32") * 3600), {"units": "seconds since run"}),
         ("lat", grid[0].astype("float64"), {"units": "degrees_north"}),
         ("lon", grid[1].astype("float64"), {"units": "degrees_east"}),
