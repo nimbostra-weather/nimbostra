@@ -24,6 +24,7 @@ import random
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -282,6 +283,10 @@ class RetriesExhausted(WcsError):
     pass
 
 
+class QuotaExhausted(WcsError):
+    """Too many 429 lately: the quota is far below the planned rate, stop asking."""
+
+
 # --------------------------------------------------------------------------- rate limiting
 
 
@@ -486,7 +491,14 @@ class WcsClient:
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
         timeout: float = 60.0,
+        throttle_window: int = 200,
+        max_throttled_ratio: float | None = 0.3,
     ) -> None:
+        """``max_throttled_ratio``: share of 429 among the last ``throttle_window``
+        responses beyond which every further fetch raises QuotaExhausted without a
+        call (2026-12-01: ~45 % of 429 for an hour; a sound run stays near 6 %).
+        None disables it.
+        """
         self.model = model
         self.auth = auth
         self.http = http
@@ -499,12 +511,31 @@ class WcsClient:
         self._stats_lock = threading.Lock()
         self.http_calls = 0
         self.throttled = 0
+        self._recent: deque[bool] = deque(maxlen=throttle_window)
+        self._max_throttled_ratio = max_throttled_ratio
+        self.quota_exhausted = False
 
-    def _count(self, throttled: bool = False) -> None:
+    def _count(self, throttled: bool = False, window: bool = True) -> None:
         with self._stats_lock:
             self.http_calls += 1
             if throttled:
                 self.throttled += 1
+            if not window:
+                return
+            self._recent.append(throttled)
+            ratio = self._max_throttled_ratio
+            if (
+                ratio is not None
+                and not self.quota_exhausted
+                and len(self._recent) == self._recent.maxlen
+                and sum(self._recent) >= ratio * len(self._recent)
+            ):
+                self.quota_exhausted = True
+                logger.error(
+                    "%d of the last %d responses were 429: stopping to spare the quota",
+                    sum(self._recent),
+                    len(self._recent),
+                )
 
     def fetch(self, req: CoverageRequest) -> bytes:
         """Return the GRIB bytes of one coverage, retrying 429, 5xx and network errors."""
@@ -514,12 +545,14 @@ class WcsClient:
         refreshed = False
         last_error = "no attempt"
         for attempt in range(self.retry.max_attempts):
+            if self.quota_exhausted:
+                raise QuotaExhausted(f"{req.key}: too many 429, not asked")
             self.limiter.acquire()
             headers = self.auth.headers()
             try:
                 resp = self.http.get(req.url, params=params, headers=headers, timeout=self._timeout)
             except httpx.TransportError as exc:
-                self._count()
+                self._count(window=False)
                 last_error = f"{type(exc).__name__}: {exc}"
                 self._sleep(self.retry.backoff(attempt, self._rng))
                 continue
@@ -609,6 +642,9 @@ class WcsClient:
                     auth_errors += 1
                     if auth_errors >= max_auth_errors:
                         stop.set()
+                except QuotaExhausted as exc:
+                    report.failed.append((req, str(exc)))
+                    stop.set()
                 except WcsError as exc:
                     report.failed.append((req, str(exc)))
         report.http_calls = self.http_calls - calls_before

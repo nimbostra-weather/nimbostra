@@ -113,6 +113,10 @@ au-delà, rien n'est lancé.
 - Téléchargement membre par membre : si plus de 20 % des champs d'un
   membre manquent, l'ingestion s'arrête au lieu de brûler le quota.
 - Arrêt immédiat sur erreur d'authentification.
+- Arrêt propre si plus de 30 % des 200 dernières réponses `GetCoverage`
+  sont des 429 : le quota est alors bien plus bas que prévu (le 2026-12-01,
+  ~45 % de refus pendant une heure, le membre 0 pas fini). Un run sain en
+  compte ~6 %. Les champs reçus sont gardés, la relance reprend là.
 - Une 429 met en pause tous les fils jusqu'à l'heure de reprise donnée par
   le serveur, et baisse le débit de 20 % (plancher 0,25 requête par
   seconde) ; 50 succès de suite le remontent de 0,25, sans dépasser le

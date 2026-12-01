@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import threading
+from collections import deque
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -18,6 +19,7 @@ from ingest.meteofrance_wcs import (
     BBox,
     CoverageNotFound,
     CoverageRequest,
+    QuotaExhausted,
     RateLimiter,
     RawStore,
     RetriesExhausted,
@@ -438,3 +440,39 @@ def test_rate_limiter_recovers_after_successes():
     assert limiter.rate == pytest.approx(5.0)  # never above the initial rate
     limiter.slow_down()
     assert limiter.rate == pytest.approx(4.0)
+
+
+def test_download_stops_when_429_dominate(tmp_path):
+    n = iter(range(10_000))
+
+    def handler(r: httpx.Request):
+        # Every other call refused, as on 2026-12-01 (~45 % of 429 for an hour).
+        if next(n) % 2:
+            return httpx.Response(429, text="throttled")
+        return httpx.Response(200, content=GRIB)
+
+    client, _ = make_client(handler)
+    client._recent = deque(maxlen=20)
+    plan = plan_run(AROME_PE, RUN, [T2M], [3600 * h for h in range(1, 11)], members=range(10))
+    report = client.download(plan, RawStore(tmp_path), workers=1)
+    assert client.quota_exhausted
+    assert not report.ok
+    assert report.http_calls == 20  # stops as soon as the window is full
+    assert any("too many 429" in msg for _, msg in report.failed)
+    with pytest.raises(QuotaExhausted):
+        client.fetch(plan[-1])
+
+
+def test_few_429_do_not_stop_the_download(tmp_path):
+    n = iter(range(10_000))
+
+    def handler(r: httpx.Request):
+        if next(n) % 10 == 5:  # 10 % of 429, like the full run of 2026-11-27
+            return httpx.Response(429, text="throttled")
+        return httpx.Response(200, content=GRIB)
+
+    client, _ = make_client(handler)
+    client._recent = deque(maxlen=20)
+    plan = plan_run(AROME_PE, RUN, [T2M], [3600 * h for h in range(1, 11)], members=range(5))
+    report = client.download(plan, RawStore(tmp_path), workers=1)
+    assert report.ok and not client.quota_exhausted
