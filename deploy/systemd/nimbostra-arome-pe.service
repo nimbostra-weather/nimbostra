@@ -1,0 +1,32 @@
+# Fetch the latest complete AROME-PE run (WCS, 25 members, 09z and 21z), then
+# convert it to Zarr. Between two runs fetch only probes (2 calls) and convert
+# skips runs already converted or not fully fetched. A full run takes hours at
+# the observed quota (6 h 40 on 2026-11-30); a run cut by the timeout resumes.
+# Paths and user are defaults: adapt them (see docs/exploitation.md).
+[Unit]
+Description=Nimbostra: AROME-PE ingestion (WCS -> Zarr)
+Wants=network-online.target
+After=network-online.target
+OnFailure=nimbostra-alert@%n.service
+
+[Service]
+Type=oneshot
+User=nimbostra
+Group=nimbostra
+WorkingDirectory=/opt/nimbostra/src
+EnvironmentFile=/opt/nimbostra/.env
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.arome_pe fetch
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.arome_pe convert --keep 2 --keep-raw 1
+TimeoutStartSec=10h
+Nice=10
+IOSchedulingClass=idle
+# About 1.6 GB per variable during the conversion.
+MemoryMax=8G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data/raw /data/zarr
+
+[Install]
+WantedBy=multi-user.target
