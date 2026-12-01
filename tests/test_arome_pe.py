@@ -730,3 +730,14 @@ def test_cli_fetch_marks_the_run_fetched_only_once_complete(tmp_path, monkeypatc
     argv = ["fetch", "--run", "20261127T09Z", "--members", "1", "--max-lead", "1"]
     assert arome_pe.main([*argv, "--raw", str(tmp_path)]) == 0
     assert (tmp_path / "20261127T09Z" / FETCHED_FILE).exists()
+
+
+def test_download_run_aborts_when_the_quota_is_exhausted(tmp_path):
+    wcs = FakeWcs()
+    client = make_client(wcs)
+    client.quota_exhausted = True
+    plan = build_plan(offline_resolution(RUN), [0, 1], 2)
+    rep = download_run(client, plan, RawStore(tmp_path), workers=1)
+    assert "429" in rep.aborted
+    assert wcs.count("GetCoverage") == 0
+    assert len(rep.reports) == 1  # stopped after the first member

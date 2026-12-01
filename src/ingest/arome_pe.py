@@ -539,11 +539,12 @@ def get_xml(
         try:
             resp = client.http.get(url, params=params, headers=headers, timeout=120.0)
         except httpx.TransportError as exc:
-            client._count()
+            client._count(window=False)
             logger.warning("%s: %s", operation, exc)
             client._sleep(client.retry.backoff(attempt, client._rng))
             continue
-        client._count(throttled=resp.status_code == 429)
+        # Metadata quota is separate: not part of the GetCoverage 429 window.
+        client._count(throttled=resp.status_code == 429, window=False)
         if resp.status_code == 200:
             return resp.text
         if resp.status_code == 401 and _is_expired_token(resp) and not refreshed:
@@ -799,6 +800,12 @@ def download_run(
         )
         if any(_is_auth_failure(msg) for _, msg in rep.failed):
             report.aborted = "erreur d'authentification"
+            break
+        if client.quota_exhausted:
+            report.aborted = (
+                "trop de refus 429 (quota bien plus bas que prévu), arrêt pour préserver "
+                "le quota ; relancer plus tard, les champs déjà reçus sont gardés"
+            )
             break
         asked = len(reqs) - rep.skipped
         if member >= 0 and asked and len(rep.missing) / asked > max_missing_ratio:
