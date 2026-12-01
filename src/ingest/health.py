@@ -47,7 +47,9 @@ GB = 1e9
 # Lowest threshold that does not raise false alerts for slowly published models.
 # AROME-PE: 2 runs a day (09z, 21z) and ~6 h 40 of download at the quota seen in
 # 2026-11, so the published run is up to ~24 h old just before the next one.
-MIN_MAX_AGE_HOURS = {"ifs": 18.0, "ifs-ens": 24.0, "arome-pe": 26.0}
+# PEARP: 2 runs a day (00z, 12z), the last lead time published some hours after
+# the run, then ~20 min of download and the conversion.
+MIN_MAX_AGE_HOURS = {"ifs": 18.0, "ifs-ens": 24.0, "arome-pe": 26.0, "pearp": 24.0}
 
 
 def max_age_for(model: str, env: dict[str, str] | None = None) -> float:
