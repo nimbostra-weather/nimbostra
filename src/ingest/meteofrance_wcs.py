@@ -491,13 +491,15 @@ class WcsClient:
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
         timeout: float = 60.0,
-        throttle_window: int = 200,
-        max_throttled_ratio: float | None = 0.3,
+        throttle_window: int = 300,
+        max_throttled_ratio: float | None = 0.1,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         """``max_throttled_ratio``: share of 429 among the last ``throttle_window``
         responses beyond which every further fetch raises QuotaExhausted without a
-        call (2026-12-01: ~45 % of 429 for an hour; a sound run stays near 6 %).
-        None disables it.
+        call. At full speed a sound run sees ~0.4 % of 429 (one per minute when the
+        minute quota is reached, probe of 2026-12-02); 10 % means the quota is down
+        to a few dozen calls per minute. None disables it.
         """
         self.model = model
         self.auth = auth
@@ -514,6 +516,7 @@ class WcsClient:
         self._recent: deque[bool] = deque(maxlen=throttle_window)
         self._max_throttled_ratio = max_throttled_ratio
         self.quota_exhausted = False
+        self._wall = wall
 
     def _count(self, throttled: bool = False, window: bool = True) -> None:
         with self._stats_lock:
@@ -562,25 +565,23 @@ class WcsClient:
             if status == 200:
                 if not resp.content.startswith(b"GRIB"):
                     raise WcsError(f"{req.key}: 200 without GRIB payload: {resp.text[:200]!r}")
-                self.limiter.success()
                 return resp.content
             if status == 401 and _is_expired_token(resp) and not refreshed:
                 self.auth.refresh(headers)
                 refreshed = True
                 continue
             if status == 429:
+                # The quota is counted per calendar minute (probe of 2026-12-02: 4292
+                # fields in 15 min at full speed, 15 refusals, each lifted at the next
+                # minute). So: no rate decrease, all workers wait for the next minute
+                # (or the announced time) and go on at full speed.
                 hint = parse_retry_after(resp)
-                wait = max(
-                    self.retry.min_429_delay,
-                    hint if hint is not None else self.retry.backoff(attempt, self._rng),
-                )
-                wait = min(wait, self.retry.max_delay)
-                rate = self.limiter.slow_down()
+                wait = hint if hint is not None else 60.0 - self._wall() % 60.0 + 0.5
+                wait = min(max(wait, 1.0), self.retry.max_delay)
                 logger.warning(
-                    "429 on %s, pausing all workers %.1fs, rate now %.2f req/s (%s)",
+                    "429 on %s, pausing all workers %.1fs (%s)",
                     req.key,
                     wait,
-                    rate,
                     _throttle_details(resp),
                 )
                 self.limiter.pause(wait)

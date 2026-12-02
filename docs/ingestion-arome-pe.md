@@ -11,7 +11,10 @@ Module : `src/ingest/arome_pe.py`, au-dessus du client WCS
 - Quota affiché sur data.gouv et sur l'abonnement : 900 requêtes par minute.
   Constaté lors du premier run complet (27-28/11/2026) : environ 30
   `GetCoverage` par minute seulement, avec des 429 même à 1 requête par
-  seconde. Restriction peut-être temporaire, à retester.
+  seconde. Cause trouvée le 2026-12-02 : le client baissait son débit à
+  chaque 429 et ne profitait plus du quota. Une sonde à plein débit, qui
+  s'arrête au premier 429 jusqu'à la minute suivante, a obtenu 4 292 champs
+  en 15 min (286 par minute, de 97 à 574 selon la minute), pour 15 refus.
 - 25 membres (1 contrôle + 24 perturbés), runs 03, 09, 15 et 21 UTC.
   Échéance maximale 51 h pour 09z et 21z, 45 h pour 03z et 15z (page
   PE-AROME de Meteociel). Le module lit la vraie liste d'échéances par
@@ -93,7 +96,8 @@ fonctionne mais le Zarr n'a ni `orog` ni `lsm`.
 | 03z, 15z (45 h) | 11 375 champs + 0 à 4 |
 
 Soit environ 43 minutes à 5 requêtes par seconde (réglage par défaut),
-22 minutes à 10 par seconde, si le quota de 900 par minute est tenu. Au
+22 minutes à 10 par seconde, si le quota de 900 par minute est tenu (à
+confirmer sur un run complet avec le client corrigé le 2026-12-02). Au
 quota constaté de ~30 par minute, un run complet a pris 6 h 40 (12 875
 champs, aucun manquant, Zarr de 8 Go, brut de 6,1 Go).
 
@@ -113,14 +117,17 @@ au-delà, rien n'est lancé.
 - Téléchargement membre par membre : si plus de 20 % des champs d'un
   membre manquent, l'ingestion s'arrête au lieu de brûler le quota.
 - Arrêt immédiat sur erreur d'authentification.
-- Arrêt propre si plus de 30 % des 200 dernières réponses `GetCoverage`
-  sont des 429 : le quota est alors bien plus bas que prévu (le 2026-12-01,
-  ~45 % de refus pendant une heure, le membre 0 pas fini). Un run sain en
-  compte ~6 %. Les champs reçus sont gardés, la relance reprend là.
+- Arrêt propre si plus de 10 % des 300 dernières réponses `GetCoverage`
+  sont des 429 : le quota est alors tombé à quelques dizaines d'appels par
+  minute. À plein débit, un run sain en compte ~0,4 %. Les champs reçus sont
+  gardés, la relance reprend là.
 - Une 429 met en pause tous les fils jusqu'à l'heure de reprise donnée par
-  le serveur, et baisse le débit de 20 % (plancher 0,25 requête par
-  seconde) ; 50 succès de suite le remontent de 0,25, sans dépasser le
-  débit de départ.
+  le serveur, sinon jusqu'au début de la minute suivante, puis le
+  téléchargement repart au même débit (pas de baisse : elle bridait le
+  fetch à ~8 champs par minute le 2026-12-01).
+- AROME et ARPEGE (API Paquets) utilisent le même identifiant d'application
+  et redemandent un token à chaque passage, ce qui invalide celui du fetch
+  AROME-PE : le client en redemande un sur le 401 suivant.
 
 ## Appels de métadonnées
 

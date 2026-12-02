@@ -418,12 +418,14 @@ def test_rate_limiter_slows_down_after_429():
     assert limiter.slow_down(0.1) == pytest.approx(0.25)  # floor
 
 
-def test_fetch_429_lowers_the_shared_rate():
+def test_fetch_429_keeps_the_rate_and_waits_for_the_next_minute():
     responses = iter([httpx.Response(429, text="throttled"), httpx.Response(200, content=GRIB)])
-    client, _ = make_client(lambda r: next(responses))
+    client, clock = make_client(lambda r: next(responses))
+    client._wall = lambda: 60.0 * 16_666_667 + 42.0  # second 42 of a minute
     before = client.limiter.rate
     client.fetch(req())
-    assert client.limiter.rate == pytest.approx(before * 0.8)
+    assert client.limiter.rate == pytest.approx(before)
+    assert clock.now == pytest.approx(18.5, abs=0.5)
 
 
 def test_rate_limiter_recovers_after_successes():
@@ -467,12 +469,12 @@ def test_few_429_do_not_stop_the_download(tmp_path):
     n = iter(range(10_000))
 
     def handler(r: httpx.Request):
-        if next(n) % 10 == 5:  # 10 % of 429, like the full run of 2026-11-27
+        if next(n) % 50 == 25:  # 2 % of 429 (0.4 % in the probe of 2026-12-02)
             return httpx.Response(429, text="throttled")
         return httpx.Response(200, content=GRIB)
 
     client, _ = make_client(handler)
-    client._recent = deque(maxlen=20)
-    plan = plan_run(AROME_PE, RUN, [T2M], [3600 * h for h in range(1, 11)], members=range(5))
+    client._recent = deque(maxlen=50)
+    plan = plan_run(AROME_PE, RUN, [T2M], [3600 * h for h in range(1, 11)], members=range(10))
     report = client.download(plan, RawStore(tmp_path), workers=1)
     assert report.ok and not client.quota_exhausted
