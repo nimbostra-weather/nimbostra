@@ -1,0 +1,426 @@
+"""Tests for the multi-model clusters: alignment, tubing, weights, end to end on Zarr stores."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import numpy as np
+import pytest
+import zarr
+
+from clusters import align, config, tubing
+from clusters.engine import (
+    ModelRead,
+    align_members,
+    cache_key,
+    cluster_point,
+    features,
+    read_models,
+)
+from point.reader import RunStore
+
+H = timedelta(hours=1)
+RUN = datetime(2026, 12, 3, 0, tzinfo=UTC)
+
+
+# --------------------------------------------------------------------------- align
+
+
+def test_time_grid_rounds_up_to_step_multiples():
+    grid = align.time_grid(datetime(2026, 12, 3, 9, 30, tzinfo=UTC), RUN + 18 * H, 3)
+    assert [t.hour for t in grid] == [12, 15, 18]
+
+
+def test_instant_picks_grid_times_only():
+    times = [RUN + i * H for i in range(7)]
+    values = np.arange(7, dtype=float)[None]
+    out = align.instant(values, times, [RUN + 3 * H, RUN + 6 * H, RUN + 9 * H])
+    assert out[0, :2].tolist() == [3.0, 6.0]
+    assert np.isnan(out[0, 2])
+
+
+def test_accumulate_hourly_and_three_hourly_agree():
+    # Hourly model: 1 mm every hour. 3-hourly model: 3 mm every 3 h.
+    hourly = [RUN + i * H for i in range(13)]
+    per_h = np.ones((1, 13))
+    per_h[0, 0] = np.nan
+    three = [RUN + i * 3 * H for i in range(5)]
+    per_3 = np.full((1, 5), 3.0)
+    per_3[0, 0] = np.nan
+    grid = [RUN + 3 * H, RUN + 6 * H, RUN + 12 * H]
+    a = align.accumulate(per_h, hourly, RUN, grid, 3)
+    b = align.accumulate(per_3, three, RUN, grid, 3)
+    assert a.tolist() == b.tolist() == [[3.0, 3.0, 3.0]]
+
+
+def test_accumulate_value_after_nan_covers_both_steps():
+    # PEARP/ARPEGE after +48 h: hourly axis, a value only every 3 h covering 3 h.
+    times = [RUN + i * H for i in range(7)]
+    v = np.array([[np.nan, 1, 1, 1, np.nan, np.nan, 6.0]])
+    out = align.accumulate(v, times, RUN, [RUN + 3 * H, RUN + 6 * H], 3)
+    assert out.tolist() == [[3.0, 6.0]]
+
+
+def test_accumulate_unknown_when_window_not_covered():
+    # 6-hourly steps cannot give 3 h amounts.
+    times = [RUN, RUN + 6 * H]
+    v = np.array([[np.nan, 6.0]])
+    out = align.accumulate(v, times, RUN, [RUN + 3 * H, RUN + 6 * H], 3)
+    assert np.isnan(out).all()
+
+
+def test_window_max_takes_steps_inside_window():
+    times = [RUN + i * H for i in range(7)]
+    v = np.array([[np.nan, 5, 9, 4, 1, 2, 3.0]])
+    out = align.window_max(v, times, [RUN + 3 * H, RUN + 6 * H], 3)
+    assert out.tolist() == [[9.0, 3.0]]
+
+
+def test_total_precipitation_from_any_layout():
+    assert align.total_precipitation({"precip_total": np.ones((1, 2))}).tolist() == [[1, 1]]
+    assert align.total_precipitation({"precip": np.ones((1, 2))}).tolist() == [[1, 1]]
+    rain, snow = np.ones((1, 2)), np.full((1, 2), 2.0)
+    assert align.total_precipitation({"rain": rain, "snow": snow}).tolist() == [[3, 3]]
+    assert align.total_precipitation({"t2m": rain}) is None
+
+
+# --------------------------------------------------------------------------- tubing
+
+
+def _two_scenarios(n_main=30, n_alt=10, seed=0):
+    rng = np.random.default_rng(seed)
+    main = rng.normal(0.0, 0.3, (n_main, 4))
+    alt = rng.normal(0.0, 0.3, (n_alt, 4)) + np.array([4.0, 0, 0, 0])
+    return np.vstack([main, alt])
+
+
+def test_tubing_every_member_classified_and_shares_sum_to_one():
+    x = _two_scenarios()
+    w = np.ones(len(x))
+    res = tubing.tubing(x, w)
+    seen = set(res.central.tolist())
+    for t in res.tubes:
+        seen |= set(t.members.tolist())
+        assert t.extreme in t.members
+        assert not set(t.members.tolist()) & set(res.central.tolist())
+    assert seen == set(range(len(x)))
+    central, tubes = res.shares(w)
+    assert central + sum(tubes) == pytest.approx(1.0)
+
+
+def test_tubing_finds_the_alternative_scenario():
+    x = _two_scenarios()
+    res = tubing.tubing(x, np.ones(len(x)))
+    alt = set(range(30, 40))
+    # Known limit of the variance criterion (docs/clusters.md): even with equal
+    # weights, a 75/25 bimodal ensemble lets a few members of the minority
+    # mode into the central cluster. The bulk stays outside.
+    assert len(set(res.central.tolist()) & alt) <= 4
+    assert set(range(30)) <= set(res.central.tolist())
+    alt -= set(res.central.tolist())
+    # The alternative is covered by tubes aimed at it; with a narrow central
+    # radius it can be split in several tubes (cylinders of radius R).
+    in_tubes = set().union(*(set(t.members.tolist()) for t in res.tubes))
+    assert alt <= in_tubes
+    biggest = max(len(set(t.members.tolist()) & alt) for t in res.tubes)
+    assert biggest >= len(alt) - 2
+
+
+def test_tubing_radius_criterion():
+    x = _two_scenarios()
+    res = tubing.tubing(x, np.ones(len(x)), radius=2.0)
+    assert set(res.central.tolist()) == set(range(30))
+    assert res.radius == 2.0
+    assert [set(t.members.tolist()) for t in res.tubes] == [set(range(30, 40))]
+
+
+def test_tubing_variance_limit_respected():
+    x = _two_scenarios()
+    w = np.ones(len(x))
+    res = tubing.tubing(x, w, fraction=0.5)
+    c = x[res.central]
+    assert c.var(axis=0).sum() <= 0.5 * res.total_variance + 1e-9
+
+
+def test_tubing_absolute_std_keeps_one_cluster_when_spread_is_small():
+    rng = np.random.default_rng(3)
+    x = rng.normal(0, 0.1, (20, 5))
+    res = tubing.tubing(x, np.ones(20), max_std=1.0)
+    assert len(res.central) == 20 and res.tubes == []
+
+
+def test_tubing_weights_move_the_mean():
+    x = np.array([[0.0], [10.0]])
+    res = tubing.tubing(x, np.array([9.0, 1.0]))
+    assert res.mean[0] == pytest.approx(1.0)
+    assert res.central.tolist() == [0]
+    assert res.tubes[0].extreme == 1
+
+
+def test_tubing_rejects_bad_input():
+    with pytest.raises(ValueError):
+        tubing.tubing(np.zeros((3, 2)), np.ones(2))
+    with pytest.raises(ValueError):
+        tubing.tubing(np.zeros((2, 2)), np.array([1.0, 0.0]))
+
+
+# --------------------------------------------------------------------------- config
+
+
+def test_config_file_loads_and_fingerprint_changes(tmp_path):
+    cfg = config.load()
+    assert cfg.model_weight("pearp") == 1.0
+    assert cfg.duplicates["ifs-ens"] == (0, "ifs")
+    assert cfg.variables["precip3h"].scale == 1.0
+    p = tmp_path / "w.yml"
+    p.write_text("models: {pearp: 2.0}\ndeterministic_boost: 1.5\n")
+    other = config.load(p)
+    assert other.model_weight("pearp") == 2.0 and other.model_weight("ifs") == 1.0
+    assert other.fingerprint != cfg.fingerprint
+
+
+def test_range_factor_decays_at_end_of_range():
+    cfg = config.ClusterConfig()
+    assert cfg.range_factor(0.5) == 1.0
+    assert cfg.range_factor(1.0) == pytest.approx(0.5)
+    assert cfg.range_factor(0.875) == pytest.approx(0.75)
+
+
+def test_criterion_switch():
+    cfg = config.ClusterConfig()
+    assert cfg.criterion == "fraction=0.5"
+    r = cfg.with_criterion("radius=1.5")
+    assert r.criterion == "radius=1.5" and r.fingerprint != cfg.fingerprint
+    assert r.with_criterion("std=0.4").criterion == "std=0.4"
+    with pytest.raises(ValueError):
+        cfg.with_criterion("gap=2")
+
+
+def test_config_rejects_bad_values():
+    with pytest.raises(ValueError):
+        config.ClusterConfig(precip_transform="cube")
+    with pytest.raises(ValueError):
+        config.ClusterConfig(central_variance_fraction=0)
+
+
+# --------------------------------------------------------------------------- engine
+
+
+def _read(model, members, *, run=RUN, step=1, last=48, t2m=5.0, orog=500.0, extra=None):
+    times = [run + i * step * H for i in range(last // step + 1)]
+    m, t = len(members), len(times)
+    rain = np.full((m, t), 0.5 * step)
+    rain[:, 0] = np.nan
+    series = {
+        "t2m": np.broadcast_to(np.asarray(t2m, dtype=float).reshape(-1, 1), (m, t)).copy(),
+        "u10": np.full((m, t), 2.0),
+        "v10": np.full((m, t), 0.0),
+        "lcc": np.full((m, t), 50.0),
+        "precip_total": rain,
+    }
+    series |= extra or {}
+    return ModelRead(model, run, list(members), times, series, orog)
+
+
+def test_align_members_weights_duplicates_and_altitude():
+    cfg = config.ClusterConfig()
+    reads = [
+        _read("ifs-ens", range(51), step=3, last=144, orog=1000.0),
+        _read("ifs", [0], step=3, last=144, orog=500.0),
+        _read("pearp", range(35), last=102),
+    ]
+    a = align_members(reads, cfg, 500.0, start=RUN + 3 * H, end=RUN + 48 * H)
+    by_model = {m["model"]: m for m in a.models}
+    # IFS-ENS member 0 is the IFS control forecast: dropped when IFS is used.
+    assert by_model["ifs-ens"]["members"] == 50 and by_model["ifs-ens"]["dropped_members"] == [0]
+    assert by_model["ifs-ens"]["member_weight"] == pytest.approx(1 / 50)
+    assert by_model["ifs"]["member_weight"] == pytest.approx(1.0)
+    weights = sum(m.weight for m in a.members)
+    assert weights == pytest.approx(3.0)
+    # IFS-ENS orography 1000 m, target 500 m: +3.25 degC.
+    first = next(i for i, m in enumerate(a.members) if m.model == "ifs-ens")
+    assert a.fields["t2m"][first, 0] == pytest.approx(5.0 + 0.0065 * 500)
+    # 0.5 mm per hour everywhere: 1.5 mm per 3 h for hourly and 3-hourly models.
+    assert np.allclose(a.fields["precip3h"], 1.5)
+
+
+def test_align_members_excludes_models_outside_window_and_decays_weight():
+    cfg = config.ClusterConfig()
+    reads = [_read("arome-pe", range(25), last=51), _read("pearp", range(35), last=102)]
+    a = align_members(reads, cfg, None, start=RUN + 54 * H, end=RUN + 96 * H)
+    assert [e["model"] for e in a.excluded] == ["arome-pe"]
+    pearp = a.models[0]
+    assert pearp["range_factor"] == pytest.approx(cfg.range_factor(96 / 102), abs=1e-3)
+    assert pearp["range_factor"] < 1
+
+
+def test_variable_absent_from_one_model_is_out_of_distance_but_summarised():
+    cfg = config.ClusterConfig()
+    rng = np.random.default_rng(0)
+    ens = _read(
+        "ifs-ens",
+        range(1, 51),
+        step=3,
+        last=144,
+        t2m=rng.normal(5, 2, 50),
+        extra={"tcc": np.full((50, 49), 80.0)},
+    )
+    pearp = _read("pearp", range(35), t2m=rng.normal(5, 2, 35), last=102)
+    del pearp.series["lcc"]
+    res = cluster_point([ens, pearp], 45.9, 6.1, cfg, start=RUN + 3 * H, end=RUN + 48 * H)
+    dist = res.body["distance"]
+    assert "lcc" not in dist["variables"] and "lcc" in dist["dropped"]
+    assert "t2m" in dist["variables"]
+    for c in res.body["clusters"]:
+        tcc = c["series"]["cloud_total"]
+        if "pearp" in c["by_model"] and "ifs-ens" in c["by_model"]:
+            assert tcc["provided_by"] == "fournie par 1 modèles sur 2"
+            assert tcc["values"][0] == pytest.approx(80.0)
+
+
+def _bimodal_reads():
+    # 70 % of the ensemble members at 5 degC, 30 % at 12 degC, ARPEGE at 5 degC.
+    rng = np.random.default_rng(1)
+    t_ens = np.where(np.arange(50) < 35, 5.0, 12.0) + rng.normal(0, 0.3, 50)
+    t_pe = np.where(np.arange(35) < 25, 5.0, 12.0) + rng.normal(0, 0.3, 35)
+    return [
+        _read("ifs-ens", range(1, 51), step=3, last=144, t2m=t_ens),
+        _read("pearp", range(35), last=102, t2m=t_pe),
+        _read("arpege", [0], last=102, t2m=5.0),
+    ]
+
+
+def test_cluster_point_two_scenarios_end_to_end():
+    cfg = config.ClusterConfig().with_criterion("radius=1")
+    res = cluster_point(_bimodal_reads(), 45.9, 6.1, cfg, start=RUN + 3 * H, end=RUN + 48 * H)
+    body = res.body
+    assert body["members"] == 86
+    assert body["distance"]["criterion"] == "radius=1"
+    best = body["clusters"][body["most_likely"]]
+    assert best["kind"] == "central"
+    assert best["by_model"] == {"ifs-ens": 35, "pearp": 25, "arpege": 1}
+    assert best["series"]["temperature"]["values"][0] == pytest.approx(5.0, abs=0.2)
+    warm = [c for c in body["clusters"] if c["kind"] == "tube"]
+    assert [c["size"] for c in warm] == [25]
+    assert warm[0]["series"]["temperature"]["values"][0] == pytest.approx(12.0, abs=0.2)
+    assert sum(c["probability"] for c in body["clusters"]) == pytest.approx(1.0, abs=0.01)
+    assert set(res.timing) == {"align_ms", "cluster_ms", "summary_ms"}
+
+
+def test_variance_criterion_absorbs_light_members_of_another_mode():
+    # Known limit (docs/clusters.md): the deterministic run weighs 50 IFS-ENS
+    # members, so a few warm ensemble members hardly change the weighted
+    # variance and enter the central cluster, biasing its mean.
+    for criterion in ("fraction=0.5", "std=0.25"):
+        cfg = config.ClusterConfig().with_criterion(criterion)
+        body = cluster_point(
+            _bimodal_reads(), 45.9, 6.1, cfg, start=RUN + 3 * H, end=RUN + 48 * H
+        ).body
+        central = body["clusters"][0]
+        assert central["size"] > 61
+        assert central["series"]["temperature"]["values"][0] > 5.05
+
+
+def test_deterministic_boost_only_changes_means():
+    rng = np.random.default_rng(2)
+    reads = [
+        _read("pearp", range(35), last=102, t2m=rng.normal(5, 0.2, 35)),
+        _read("arpege", [0], last=102, t2m=6.0),
+    ]
+    base = config.ClusterConfig(central_variance_fraction=1.0)
+    boosted = replace(base, deterministic_boost=10.0, fingerprint="")
+    a = cluster_point(reads, 45.9, 6.1, base, start=RUN + 3 * H, end=RUN + 24 * H).body
+    b = cluster_point(reads, 45.9, 6.1, boosted, start=RUN + 3 * H, end=RUN + 24 * H).body
+    assert [c["probability"] for c in a["clusters"]] == [c["probability"] for c in b["clusters"]]
+    ta = a["clusters"][0]["series"]["temperature"]["values"][0]
+    tb = b["clusters"][0]["series"]["temperature"]["values"][0]
+    assert tb > ta
+
+
+def test_features_drop_steps_with_nan():
+    cfg = config.ClusterConfig()
+    r = _read("pearp", range(5), last=24)
+    r.series["lcc"][:, 3] = np.nan  # lcc missing at +3 h
+    a = align_members([r], cfg, None, start=RUN + 3 * H, end=RUN + 24 * H)
+    f = features(a, cfg)
+    assert f.entries == 8 * 5 - 1
+
+
+def test_cache_key_depends_on_runs_config_and_cell():
+    cfg = config.ClusterConfig()
+    runs = {"pearp": RUN, "ifs-ens": RUN}
+    k = cache_key(45.8991, 6.1291, None, runs, cfg)
+    assert k == cache_key(45.9009, 6.1309, None, dict(reversed(runs.items())), cfg)
+    assert k != cache_key(45.91, 6.13, None, runs, cfg)
+    assert k != cache_key(45.9, 6.13, None, {"pearp": RUN + 12 * H, "ifs-ens": RUN}, cfg)
+    assert k != cache_key(
+        45.9, 6.13, None, runs, replace(cfg, deterministic_boost=2, fingerprint="")
+    )
+
+
+# --------------------------------------------------------------------------- Zarr
+
+
+def _store(root, model, members, leads, *, t2m_by_member):
+    lats = np.round(np.arange(45.0, 46.0, 0.1), 2)
+    lons = np.round(np.arange(6.0, 7.0, 0.1), 2)
+    path = root / model / f"{RUN:%Y%m%dT%HZ}.zarr"
+    g = zarr.open_group(str(path), mode="w", zarr_format=3).create_group("surface")
+    for name, values in (
+        ("member", np.arange(members, dtype="int16")),
+        ("time", np.array(leads, dtype="int32") * 3600),
+        ("lat", lats),
+        ("lon", lons),
+    ):
+        a = g.create_array(name, shape=values.shape, dtype=values.dtype, dimension_names=[name])
+        a[...] = values
+    shape = (members, len(leads), lats.size, lons.size)
+    step = leads[1] - leads[0]
+    rain = np.full(shape, 0.2 * step)  # 0.2 mm per hour
+    rain[:, 0] = np.nan
+    fields = {
+        "t2m": np.broadcast_to(np.asarray(t2m_by_member)[:, None, None, None], shape),
+        "u10": np.full(shape, 1.0),
+        "v10": np.full(shape, 1.0),
+        "lcc": np.full(shape, 40.0),
+        "rain": rain,
+        "snow": np.where(np.isnan(rain), np.nan, 0.0),
+        "r2": np.full(shape, 70.0),
+    }
+    for name, values in fields.items():
+        a = g.create_array(
+            name,
+            shape=shape,
+            dtype="float32",
+            chunks=(members, len(leads), 8, 8),
+            fill_value=np.nan,
+            dimension_names=["member", "time", "lat", "lon"],
+        )
+        a[...] = np.asarray(values, dtype="float32")
+    o = g.create_array(
+        "orog", shape=(lats.size, lons.size), dtype="float32", dimension_names=["lat", "lon"]
+    )
+    o[...] = 800.0
+    (root / model / "latest.json").write_text(
+        json.dumps({"run": RUN.strftime("%Y-%m-%dT%H:%M:%SZ"), "path": path.name})
+    )
+    return RunStore(root / model, model)
+
+
+def test_read_models_and_cluster_from_zarr(tmp_path):
+    rng = np.random.default_rng(5)
+    pearp = _store(tmp_path, "pearp", 35, list(range(49)), t2m_by_member=rng.normal(3, 1, 35))
+    ens = _store(tmp_path, "ifs-ens", 51, list(range(0, 49, 3)), t2m_by_member=rng.normal(3, 1, 51))
+    missing = RunStore(tmp_path / "arome", "arome")
+    reads, errors = read_models({"pearp": pearp, "ifs-ens": ens, "arome": missing}, 45.5, 6.5)
+    assert [r.model for r in reads] == ["pearp", "ifs-ens"] and "arome" in errors
+    assert reads[0].series["t2m"].shape == (35, 49)
+    assert "r2" not in reads[0].series  # only what the clusters need is read
+    res = cluster_point(reads, 45.5, 6.5, config.ClusterConfig(), elevation=800.0, end=RUN + 48 * H)
+    body = res.body
+    assert body["members"] == 86  # no IFS: IFS-ENS keeps its control
+    assert body["window"]["start"] == "2026-12-03T03:00:00Z"
+    assert body["distance"]["variables"] == ["t2m", "precip3h", "u10", "v10", "lcc"]
+    assert body["clusters"][0]["series"]["precipitation"]["values"][0] == pytest.approx(0.6)

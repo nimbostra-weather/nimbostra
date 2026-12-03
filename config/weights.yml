@@ -1,0 +1,55 @@
+# Multi-model clusters: weights and parameters (see docs/clusters.md).
+# Changing this file changes the clusters: its fingerprint is part of the cache key.
+
+# One weight per model. Member weight = model weight / number of members used
+# (CLAUDE.md). A model missing here gets the default weight 1.0.
+models:
+  arome: 1.0
+  arpege: 1.0
+  ifs: 1.0
+  arome-pe: 1.0
+  pearp: 1.0
+  ifs-ens: 1.0
+
+# Extra factor on deterministic members when averaging a cluster (display
+# only: membership and probabilities are not affected). 1.0 = no boost.
+deterministic_boost: 1.0
+
+# Weight decay at the end of a model's range: factor 1 until `start` (share of
+# the model's last lead time reached by the end of the window), then linear
+# down to `floor` at the last lead time.
+range_decay:
+  start: 0.75
+  floor: 0.5
+
+# Common valid-time grid (hours, UTC multiples) and default window length.
+step_hours: 3
+window_hours: 48
+
+# Distance: fixed vector of variables present in every model.
+# weight: share in the squared distance; scale: value of one "unit" of
+# difference (after the precipitation transform for precip3h).
+distance:
+  precip_transform: sqrt   # sqrt | log1p | none, applied to the 3 h amounts in mm
+  variables:
+    t2m: {weight: 1.0, scale: 2.0}       # degC, altitude-corrected
+    precip3h: {weight: 1.0, scale: 1.0}  # sqrt(mm / 3 h)
+    u10: {weight: 0.5, scale: 3.0}       # m s-1
+    v10: {weight: 0.5, scale: 3.0}       # m s-1
+    lcc: {weight: 1.0, scale: 30.0}      # %
+
+# Atger tubing. Central cluster: members nearest to the ensemble mean, added
+# while the cluster variance stays below `central_variance_fraction` of the
+# total variance; or, if `central_std` is set (normalised units), while the
+# cluster standard deviation stays below it (Atger's "seasonal" variant); or,
+# if `central_radius` is set, every member within that distance of the mean.
+# Priority: radius, then std, then fraction. To be chosen from the measures.
+tubing:
+  central_variance_fraction: 0.5
+  central_std: null
+  central_radius: null
+
+# Same forecast stored twice: IFS-ENS member 0 is the IFS control run, i.e.
+# the IFS deterministic forecast at 0.25°. Dropped when `ifs` is used.
+duplicates:
+  ifs-ens: {member: 0, when: ifs}
