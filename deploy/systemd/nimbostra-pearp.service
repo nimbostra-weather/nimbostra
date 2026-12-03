@@ -22,7 +22,9 @@ TimeoutStartSec=90min
 Nice=10
 IOSchedulingClass=idle
 # Fields are spooled to disk (~3 GB next to the store) and written variable by
-# variable: ~0.65 GB peak RSS measured on a full-size synthetic run.
+# variable: 757 MB peak RSS on the real 2026-12-03 00z run. systemd's "Mem peak"
+# also counts the page cache (GRIB files read, spool, Zarr): 13 GB under a 20G
+# limit for that same run, reclaimed on demand under this limit.
 MemoryMax=3G
 NoNewPrivileges=yes
 PrivateTmp=yes
