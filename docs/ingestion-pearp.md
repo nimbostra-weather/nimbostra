@@ -124,11 +124,56 @@ member × time × lat × lon), découpé sur la France + ~100 km.
   point calcule la rafale à partir de ses composantes.
 - Orographie : le fichier `constant-eurat01.grib2` d'ARPEGE (même grille),
   donné par `PEARP_CONSTANTS` ou, à défaut, `ARPEGE_CONSTANTS`.
-- Mémoire : ~190 Mo par paramètre GRIB, ~3 Go en tout pendant la conversion.
+- Mémoire : les champs décodés sont écrits au fil de la lecture dans un
+  fichier tampon par variable (`<run>.zarr.spool`, à côté du store, ~3 Go sur
+  disque, supprimé à la fin), puis chaque variable est assemblée et écrite à
+  son tour. Pic mesuré sur un run synthétique de taille réelle (35 membres,
+  67 échéances, 16 champs, grille EURAT01 complète en entrée) : ~0,4 Go
+  d'allocations, ~0,65 Go de RSS. `MemoryMax=3G` dans l'unité laisse de la
+  marge (voir « Incident du 2026-12-03 »).
 
 Exploitation : `deploy/systemd/nimbostra-pearp.service` et `.timer` (toutes
 les 10 min, un seul run brut gardé), seuil d'alerte de fraîcheur 24 h ; voir
 `docs/exploitation.md`.
+
+## Incident du 2026-12-03 : convert tué par l'OOM killer
+
+Symptôme : `nimbostra-pearp.service` en `failed (Result: oom-kill)`, pic à
+20 Go avec `MemoryMax=20G` (après un enlisement en swap avec `MemoryMax=6G`),
+et un `<run>.zarr.tmp` partiel dans `$DATA_DIR/pearp`.
+
+Cause : `crop` (`src/ingest/zarr_writer.py`) renvoyait une vue numpy du
+champ décodé. Chaque champ recadré gardait donc en vie le champ EURAT01
+complet (741 × 521 points, 1,5 Mo) au lieu de 116 × 171 (79 Ko), soit ×19.
+Seuls les champs dont l'unité est convertie (t2m, sp, mslp, au moins) étaient
+copiés ; les autres (jusqu'à 13 sur 16) restaient des vues. Pour un run (~37 000 champs) : ~46 Go au
+lieu des ~3 Go prévus. Ce n'est lié ni à la PR #35 (WCS seulement), ni à
+`--keep 2` (simple nettoyage après la conversion), ni à un changement de
+profil : le code de conversion n'a pas changé depuis la PR #32. Les runs
+convertis avant sont probablement passés grâce au swap (non vérifié).
+
+Correctif : `crop` copie la zone recadrée, et la conversion n'accumule plus
+les champs en mémoire (fichier tampon par variable, voir « Mémoire »
+ci-dessus). Le test `tests/test_convert_memory.py` mesure le pic avec
+`tracemalloc` sur des données synthétiques et échoue avec l'ancien code.
+
+Reconvertir un run resté en `.tmp` (le run brut doit être encore présent ;
+le fetch voit « already staged » et ne télécharge rien) :
+
+```bash
+sudo systemctl stop nimbostra-pearp.timer
+# mettre à jour le code (git pull) dans le clone du serveur, puis :
+rm -rf "$DATA_DIR"/pearp/20261203T00Z.zarr.tmp "$DATA_DIR"/pearp/20261203T00Z.zarr.spool
+sudo systemctl start nimbostra-pearp.service   # même environnement et mêmes limites que le timer
+journalctl -u nimbostra-pearp.service -n 20 --no-pager
+systemctl show nimbostra-pearp.service -p MemoryPeak
+sudo systemctl start nimbostra-pearp.timer
+```
+
+`$DATA_DIR` est celui du `.env`. La conversion supprime d'elle-même un `.tmp`
+ou un `.spool` périmé, mais les effacer avant libère l'espace tout de suite.
+Si un drop-in a relevé la limite (`MemoryMax=20G`), le ramener à la valeur de
+l'unité : `sudo systemctl edit nimbostra-pearp.service`.
 
 ## Budget par run (estimation)
 

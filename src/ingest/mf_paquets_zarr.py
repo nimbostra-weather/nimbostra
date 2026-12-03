@@ -29,10 +29,14 @@ turned into amounts per step, K -> °C, Pa -> hPa, cloud fractions -> %.
 Units are converted from the GRIB ``units`` key, and an unexpected unit is an
 error rather than a silent mistake.
 
-Memory: the whole run is held in RAM before writing, about 400 MB per variable
-on the cropped AROME grid (52 lead times x ~1150 x 1700 float32), so ~6 GB in
-total; ARPEGE 0.1° needs ~8 MB per variable, PEARP ~190 MB per GRIB parameter
-(35 members x 67 lead times x 116 x 171), ~3 GB in total.
+Memory: decoded fields are not kept in RAM. Each cropped field is appended to
+a per-variable spool file (raw float32, ``<run tag>.zarr.spool`` next to the
+store), then each variable is assembled, converted and written in turn. The
+peak is about three times one variable: ~400 MB per variable on the cropped
+AROME grid (52 lead times x ~1150 x 1700 float32), ~190 MB for PEARP
+(35 members x 67 lead times x 116 x 171), ~8 MB for ARPEGE. The spool takes
+on disk the size of the uncompressed run (PEARP ~3 GB) until the store is
+published.
 """
 
 from __future__ import annotations
@@ -484,6 +488,80 @@ class ConvertReport:
     missing: dict[str, list[int]] = field(default_factory=dict)
 
 
+class _Spool:
+    """Decoded fields on disk, one raw float32 file per variable, read back variable by variable.
+
+    Keeping every field of a run in RAM costs the whole uncompressed run (PEARP:
+    ~3 GB, and ~46 GB when the fields were views of the uncropped grid). Here a
+    field costs nothing once written; ``assemble`` rebuilds one variable as
+    (member, time, lat, lon).
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        if path.exists():
+            logger.warning("removing stale %s", path)
+            shutil.rmtree(path)
+        path.mkdir(parents=True)
+        self.index: dict[str, dict[tuple[int, int], int]] = {}
+        self.shape: tuple[int, int] | None = None
+        self._files: dict[str, object] = {}
+        self._count: dict[str, int] = {}
+
+    def add(self, name: str, key: tuple[int, int], values: np.ndarray) -> bool:
+        """Append one field; return False when ``key`` was already there (the last one wins)."""
+        if self.shape is None:
+            self.shape = values.shape
+        elif values.shape != self.shape:
+            raise ValueError(f"{name}: field shape {values.shape} differs from {self.shape}")
+        fh = self._files.get(name)
+        if fh is None:
+            fh = self._files[name] = open(self.path / f"{name}.f32", "wb")  # noqa: SIM115
+            self._count[name] = 0
+        np.ascontiguousarray(values, dtype=np.float32).tofile(fh)
+        by_key = self.index.setdefault(name, {})
+        new = key not in by_key
+        by_key[key] = self._count[name]
+        self._count[name] += 1
+        return new
+
+    def finish(self) -> None:
+        for fh in self._files.values():
+            fh.close()
+        self._files.clear()
+
+    def assemble(
+        self,
+        name: str,
+        m_idx: dict[int, int],
+        t_idx: dict[int, int],
+        shape: tuple[int, int, int, int],
+    ) -> np.ndarray:
+        data = np.full(shape, np.nan, dtype=np.float32)
+        by_key = self.index[name]
+        mm = np.memmap(
+            self.path / f"{name}.f32",
+            dtype=np.float32,
+            mode="r",
+            shape=(self._count[name], *shape[2:]),
+        )
+        try:
+            for (m, h), pos in by_key.items():
+                if m in m_idx and h in t_idx:  # a sum part may have extra keys
+                    data[m_idx[m], t_idx[h]] = mm[pos]
+        finally:
+            del mm
+        return data
+
+    def drop(self, name: str) -> None:
+        self.index.pop(name, None)
+        (self.path / f"{name}.f32").unlink(missing_ok=True)
+
+    def close(self) -> None:
+        self.finish()
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
 def _match(meta: MessageMeta, specs: Iterable[VarSpec]) -> VarSpec | None:
     for spec in specs:
         if spec.matches(meta):
@@ -538,11 +616,58 @@ def convert_run(
         # Read first, so its static fields are kept over any found later.
         static_packages = static_packages | {CONSTANTS_PACKAGE}
         files.insert(0, (CONSTANTS_PACKAGE, Path(constants)))
+
+    out_root = Path(out_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+    final = out_root / f"{run_tag(run)}.zarr"
+    tmp = final.with_name(final.name + ".tmp")
+    spool = _Spool(final.with_name(final.name + ".spool"))
+    try:
+        report = _convert_spooled(
+            stage,
+            manifest,
+            run,
+            files,
+            spool,
+            tmp,
+            final,
+            reader=reader,
+            variables=variables,
+            bbox=bbox,
+            static_packages=static_packages,
+            required=required,
+            attrs=attrs,
+            spatial_chunk=spatial_chunk,
+            sums=sums,
+        )
+    finally:
+        spool.close()
+    _publish(tmp, final)
+    return report
+
+
+def _convert_spooled(
+    stage: RunStage,
+    manifest: dict,
+    run: datetime,
+    files: list[tuple[str, Path]],
+    spool: _Spool,
+    tmp: Path,
+    final: Path,
+    *,
+    reader: MessageReader,
+    variables: tuple[VarSpec, ...],
+    bbox: BBox | None,
+    static_packages: frozenset[str],
+    required: frozenset[str],
+    attrs: dict | None,
+    spatial_chunk: int,
+    sums: tuple[SumSpec, ...],
+) -> ConvertReport:
     time_specs = tuple(v for v in variables if v.kind != "static")
     static_specs = tuple(v for v in variables if v.kind == "static")
 
-    # Pass over every file, collecting fields per variable and (member, lead hour).
-    fields: dict[str, dict[tuple[int, int], np.ndarray]] = {}
+    # Pass over every file, spooling fields per variable and (member, lead hour).
     static: dict[str, np.ndarray] = {}
     units_seen: dict[str, str] = {}
     unknown: dict[str, int] = {}
@@ -566,6 +691,7 @@ def convert_run(
             if decoded is None:
                 continue  # static field already read
             f = crop(decoded, bbox)
+            del decoded  # the uncropped field is not needed any more
             if grid is None:
                 grid = (f.lats, f.lons)
             elif not (
@@ -583,42 +709,48 @@ def convert_run(
             grib_units = accumulated_units(meta.units) if spec.kind == "accum" else meta.units
             values = convert_units(f.values.astype(np.float32, copy=False), grib_units, spec.units)
             if spec.kind == "static":
-                static[spec.name] = values
+                static[spec.name] = np.array(values, dtype=np.float32)  # own copy, small
             else:
-                by_step = fields.setdefault(spec.name, {})
                 key = (meta.number, meta.end_step)
-                if key in by_step:
+                if not spool.add(spec.name, key, values):
                     logger.warning(
                         "%s: duplicate field for member %d at +%dh, keeping the last",
                         spec.name,
                         *key,
                     )
-                by_step[key] = values
             n_fields += 1
+    spool.finish()
 
     if grid is None:
         raise ValueError(f"{stage.path}: no known variable in the run")
     specs = {s.name: s for s in variables}
+    # Stored variable -> spooled parts (itself, or the parts of a SumSpec).
+    stored: dict[str, tuple[str, ...]] = {n: (n,) for n in spool.index}
     for total in sums:
-        specs[total.name] = _sum_parts(total, fields, specs, units_seen)
-    absent = sorted(required - set(fields) - set(static))
+        specs[total.name] = _sum_spec(total, specs)
+        for p in total.parts:
+            stored.pop(p, None)
+        if all(p in spool.index for p in total.parts):
+            stored[total.name] = total.parts
+            units_seen[total.name] = " + ".join(units_seen[p] for p in total.parts)
+    absent = sorted(required - set(stored) - set(static))
     if absent:
         raise ValueError(
             f"{stage.path}: required variables missing: {absent}; "
             f"unknown GRIB keys: {sorted(unknown)}"
         )
 
-    # Lead times: every hour seen in any instant field, plus 0 if any file has it.
-    steps = np.array(sorted({h for by_step in fields.values() for _, h in by_step}), dtype=np.int32)
+    # Lead times and members: every (member, hour) of a stored variable; a sum
+    # only has the keys that all its parts have.
+    keys = set().union(
+        *(set.intersection(*(set(spool.index[p]) for p in parts)) for parts in stored.values())
+    )
+    steps = np.array(sorted({h for _, h in keys}), dtype=np.int32)
     t_idx = {int(h): i for i, h in enumerate(steps)}
-    members = sorted({m for by_step in fields.values() for m, _ in by_step})
+    members = sorted({m for m, _ in keys})
     m_idx = {m: i for i, m in enumerate(members)}
     shape = (len(members), steps.size, grid[0].size, grid[1].size)
 
-    out_root = Path(out_root)
-    out_root.mkdir(parents=True, exist_ok=True)
-    final = out_root / f"{run_tag(run)}.zarr"
-    tmp = final.with_name(final.name + ".tmp")
     if tmp.exists():
         logger.warning("removing stale %s", tmp)
         shutil.rmtree(tmp)
@@ -642,12 +774,14 @@ def convert_run(
         codec = ZstdCodec(level=ZSTD_LEVEL)
         chunk_ll = (min(spatial_chunk, shape[2]), min(spatial_chunk, shape[3]))
 
-        for name, by_step in fields.items():
+        for name, parts in stored.items():
             spec = specs[name]
-            data = np.full(shape, np.nan, dtype=np.float32)
-            for (m, h), values in by_step.items():
-                data[m_idx[m], t_idx[h]] = values
-            by_step.clear()  # release per-step arrays as we go
+            # One variable in RAM at a time; a sum is NaN where any part is missing.
+            data = spool.assemble(parts[0], m_idx, t_idx, shape)
+            for part in parts[1:]:
+                data += spool.assemble(part, m_idx, t_idx, shape)
+            for part in parts:
+                spool.drop(part)
             if spec.kind == "accum":
                 for i in range(len(members)):
                     data[i] = per_step(data[i], steps)
@@ -694,34 +828,20 @@ def convert_run(
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-
-    _publish(tmp, final)
     return report
 
 
-def _sum_parts(
-    total: SumSpec,
-    fields: dict[str, dict[tuple[int, int], np.ndarray]],
-    specs: dict[str, VarSpec],
-    units_seen: dict[str, str],
-) -> VarSpec:
-    """Replace the parts of ``total`` in ``fields`` by their sum; return the spec of the sum.
+def _sum_spec(total: SumSpec, specs: dict[str, VarSpec]) -> VarSpec:
+    """The spec of a sum of parts; the parts must share kind and unit.
 
     A part with no field at all leaves the sum absent (so a required sum
-    fails); a (member, lead time) missing in one part is left out of the sum.
+    fails); a (member, lead time) missing in one part is NaN in the sum.
     """
     parts = [specs[p] for p in total.parts]
     first = parts[0]
     if any(p.kind != first.kind or p.units != first.units for p in parts):
         raise ValueError(f"{total.name}: parts {total.parts} differ in kind or unit")
-    spec = VarSpec(total.name, (), first.units, first.kind, description=total.description)
-    by_part = [fields.pop(p, None) for p in total.parts]
-    if any(b is None for b in by_part):
-        return spec
-    keys = set.intersection(*(set(b) for b in by_part))
-    fields[total.name] = {k: sum(b[k] for b in by_part) for k in sorted(keys)}
-    units_seen[total.name] = " + ".join(units_seen[p] for p in total.parts)
-    return spec
+    return VarSpec(total.name, (), first.units, first.kind, description=total.description)
 
 
 def _var_attrs(spec: VarSpec, grib_units: str) -> dict:
