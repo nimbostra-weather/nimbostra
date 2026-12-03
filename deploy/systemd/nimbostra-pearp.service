@@ -21,8 +21,9 @@ ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.mf_paquets_convert convert -
 TimeoutStartSec=90min
 Nice=10
 IOSchedulingClass=idle
-# 16 GRIB parameters x 35 members x 67 lead times, cropped to France (~3 GB in float32).
-MemoryMax=6G
+# Fields are spooled to disk (~3 GB next to the store) and written variable by
+# variable: ~0.65 GB peak RSS measured on a full-size synthetic run.
+MemoryMax=3G
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

@@ -119,4 +119,6 @@ des tables WMO d'eccodes 2.50, pas encore d'un fichier AROME réel. La commande
 retenue (`-` si ignorée).
 
 Ordre de grandeur : environ 2 s d'écriture par variable, 0,4 Go par variable
-au plus, et ~6 Go de mémoire pendant la conversion.
+au plus. Les champs passent par un fichier tampon sur disque (`.zarr.spool`,
+taille du run non compressé) : en mémoire, une variable à la fois (quelques
+copies au pic, ~1,5 Go estimé, non remesuré sur un vrai run).

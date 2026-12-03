@@ -124,7 +124,12 @@ def crop(field: DecodedField, bbox: BBox | None) -> DecodedField:
         raise ValueError("bbox does not intersect the field")
     sl_lat = slice(ilat[0], ilat[-1] + 1)
     sl_lon = slice(ilon[0], ilon[-1] + 1)
-    return DecodedField(field.values[sl_lat, sl_lon], field.lats[sl_lat], field.lons[sl_lon])
+    values = field.values[sl_lat, sl_lon]
+    if values.size < field.values.size:
+        # A slice is a view that keeps the whole source field alive: copy it, or
+        # every kept field costs the full grid (PEARP: 741 x 521 instead of 171 x 116).
+        values = values.copy()
+    return DecodedField(values, field.lats[sl_lat].copy(), field.lons[sl_lon].copy())
 
 
 @dataclass
