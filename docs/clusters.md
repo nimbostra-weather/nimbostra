@@ -224,6 +224,53 @@ regrouper en « autres » les tubes de probabilité < 5 % pour l'affichage.
 Si tous les modèles du cluster ne les fournissent pas, la série porte
 `provided_by: "fournie par N modèles sur M"` et la liste des modèles.
 
+## Format de sortie et sourcing
+
+Le moteur (`cluster_point`) renvoie un dictionnaire prêt pour le JSON. La
+route d'API (`/v1/clusters/point`, cache, `tz=`) est pour la tranche
+suivante ; schéma proposé, colonnaire comme les autres routes (les listes
+sont alignées sur `times` ou `hourly.times`, toutes les heures en UTC) :
+
+```json
+{
+  "times": ["2026-12-03T03:00:00Z", "2026-12-03T06:00:00Z"],
+  "hourly": {"times": ["2026-12-03T01:00:00Z", "..."], "until_day": 1,
+             "timezone": "UTC", "interpolated_weight": 0.5},
+  "models": [{"model": "arome-pe", "family": "arome", "members": 25,
+              "member_weight": 0.03846, "range_factor": 1.0, "...": "..."}],
+  "excluded_models": [{"model": "arome", "reason": "window outside the run's range"}],
+  "clusters": [{
+    "kind": "central", "probability": 0.62, "size": 61,
+    "by_model": {"arome-pe": 18, "ifs-ens": 35},
+    "members": {"arome-pe": [0, 2, 5], "ifs-ens": [1, 4, 7]},
+    "sourcing": {"arome-pe": [18, 18], "ifs-ens": [35, 35]},
+    "series": {"temperature": {"units": "degC", "values": [5.1, 4.8]}},
+    "hourly": {
+      "sourcing": {"native": {"arome-pe": [18, 18, 18]},
+                   "smoothed": {"ifs-ens": [35, 35, 0]}},
+      "series": {"temperature": {"units": "degC", "values": [5.0, 4.9, 4.8],
+                                 "smoothed": ["ifs-ens"], "smoothed_share": 0.41}}
+    }
+  }],
+  "most_likely": 0
+}
+```
+
+**Sourcing** (demande de Lionel, 2026-12-04) : pour chaque cluster,
+- `members` : numéros des membres retenus, par modèle (l'appartenance vient
+  du tubing et vaut pour toute la fenêtre) ;
+- `sourcing` : à chaque échéance de 3 h, nombre de membres de chaque modèle
+  qui ont une valeur (température) et entrent donc dans la moyenne ;
+- `hourly.sourcing` : à chaque heure, membres à valeur horaire native et
+  membres lissés depuis le pas de 3 h, par modèle ;
+- au niveau de la réponse, `models` (poids de chaque modèle) et
+  `excluded_models` (modèles écartés de la fenêtre et pourquoi).
+Une variable absente d'un modèle à toutes les échéances est signalée dans sa
+série (`provided_by`, `models`). Les comptes sont donnés pour la température :
+un trou ponctuel d'une autre variable (lcc absente à +0 h chez AROME-PE) n'y
+apparaît pas. Taille mesurée : ~6 Ko par cluster en JSON (test à trois modèles, 48 h), numéros de
+membres compris ; `members` pourra passer sur demande si la réponse grossit.
+
 ## Risque principal à vérifier sur données réelles
 
 Les modèles ont des biais systématiques (température d'AROME vs IFS en

@@ -509,14 +509,24 @@ def test_cluster_hourly_series_weights_native_values_more():
     assert body["hourly"]["times"][-1] == "2026-12-04T23:00:00Z"
     assert len(body["hourly"]["times"]) == 47
     (c,) = body["clusters"]
-    t = c["hourly"]["temperature"]
+    t = c["hourly"]["series"]["temperature"]
     # Both models weigh 1 (window end +36 h, no range decay). At 03 UTC both are native: mean 7. At 01 UTC IFS-ENS
     # is smoothed (weight 0.5): (4 * 1 + 10 * 0.5) / 1.5 = 6.
     assert t["values"][2] == pytest.approx(7.0)
     assert t["values"][0] == pytest.approx(6.0)
     assert t["smoothed"] == ["ifs-ens"]
     # Precipitation: 0.5 mm per hour for both, smoothing keeps the amounts.
-    assert c["hourly"]["precipitation"]["values"] == pytest.approx([0.5] * 47)
+    assert c["hourly"]["series"]["precipitation"]["values"] == pytest.approx([0.5] * 47)
+    # Sourcing: members kept, and per hour which ones are native or smoothed.
+    assert c["members"]["ifs-ens"] == list(range(1, 51))
+    src = c["hourly"]["sourcing"]
+    assert src["native"]["arome-pe"][:3] == [25, 25, 25]
+    assert src["native"]["ifs-ens"][:3] == [0, 0, 50]
+    assert src["smoothed"]["ifs-ens"][:3] == [50, 50, 0]
+    assert "arome-pe" not in src["smoothed"]
+    assert c["sourcing"]["ifs-ens"][0] == 50 and len(c["sourcing"]["arome-pe"]) == len(
+        body["times"]
+    )
     # The 3-hourly series of the tubing are unchanged.
     assert c["series"]["temperature"]["values"][0] == pytest.approx(7.0)
 

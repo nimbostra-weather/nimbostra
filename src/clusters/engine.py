@@ -449,10 +449,39 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
     by_model: dict[str, int] = {}
     for i in idx:
         by_model[members[i].model] = by_model.get(members[i].model, 0) + 1
-    out = {"size": len(idx), "by_model": by_model, "series": series}
+    out = {
+        "size": len(idx),
+        "by_model": by_model,
+        "members": _member_ids([members[i] for i in idx]),
+        "sourcing": _sourcing([members[i] for i in idx], f["t2m"]),
+        "series": series,
+    }
     if a.hourly is not None:
         out["hourly"] = summarise_hourly(idx, a.hourly, w, config, [members[i] for i in idx])
     return out
+
+
+def _member_ids(members: list[Member]) -> dict[str, list[int]]:
+    """Member numbers of a cluster, by model."""
+    out: dict[str, list[int]] = {}
+    for m in members:
+        out.setdefault(m.model, []).append(m.number)
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def _sourcing(members: list[Member], values: np.ndarray, keep=None) -> dict[str, list[int]]:
+    """Per model, how many of the cluster's members have a value at each time.
+
+    ``values`` (member, time) is the temperature; ``keep`` (same shape, bool)
+    further restricts the count (e.g. native or smoothed hourly values).
+    """
+    ok = ~np.isnan(values)
+    if keep is not None:
+        ok &= keep
+    out: dict[str, np.ndarray] = {}
+    for k, m in enumerate(members):
+        out[m.model] = out.get(m.model, 0) + ok[k].astype(int)
+    return {model: [int(x) for x in counts] for model, counts in out.items() if counts.any()}
 
 
 def summarise_hourly(
@@ -491,6 +520,10 @@ def summarise_hourly(
             )
         series[name] = entry
 
+    sourcing = {
+        "native": _sourcing(members, f["t2m"], nat["t2m"]),
+        "smoothed": _sourcing(members, f["t2m"], ~nat["t2m"]),
+    }
     put("temperature", f["t2m"], "t2m")
     put("precipitation", f["precip"], "precip")
     put("wind_speed", derived.wind_speed(f["u10"], f["v10"]), "u10")
@@ -503,7 +536,7 @@ def summarise_hourly(
     put("wind_gust", f["gust"], "gust")
     put("cloud_l", f["lcc"], "lcc")
     put("cloud_total", f["tcc"], "tcc")
-    return series
+    return {"sourcing": sourcing, "series": series}
 
 
 @dataclass
