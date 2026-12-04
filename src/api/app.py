@@ -4,7 +4,9 @@ Routes:
 - ``GET /v1/models``: available models, their current run, grid extent and variables;
 - ``GET /v1/raw/{model}/point``: stored values interpolated at a point, no correction;
 - ``GET /v1/forecast/point``: altitude-corrected forecast with derived quantities
-  (one model, AROME by default; the multi-model clusters come later).
+  (one model, AROME by default);
+- ``GET /v1/clusters/point``: multi-model clusters at a point (weighted Atger
+  tubing over every served model, docs/clusters.md), computed on demand.
 
 Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``): both point routes return every member
 (``members`` and one list of values per member) unless ``member=`` picks one;
@@ -29,16 +31,20 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse
 
+from clusters import config as cluster_config
+from clusters.config import ClusterConfig
+from clusters.engine import ModelRead, cluster_point, read_model
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from ingest.health import (
@@ -112,6 +118,10 @@ class Settings:
     models: tuple[str, ...] = ("arome",)
     dem: ElevationSource | None = None
     stores: dict[str, RunStore] = field(default_factory=dict)
+    # Cluster parameters (config/weights.yml), loaded once at start-up.
+    clusters: ClusterConfig | None = None
+    # Request time of the clusters' hourly series; replaced in tests.
+    clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
     def store(self, model: str) -> RunStore:
         if model not in self.models or model not in KNOWN_MODELS:
@@ -136,6 +146,14 @@ class Timer:
         now = time.perf_counter()
         self.steps[name] = self.steps.get(name, 0.0) + (now - self._last) * 1000
         self._last = now
+
+    def record(self, steps: dict[str, float]) -> None:
+        """Add steps timed elsewhere (``{"align_ms": 3.2}``) and restart the clock,
+        so that the next ``step`` does not count them twice."""
+        for name, ms in steps.items():
+            key = name.removesuffix("_ms")
+            self.steps[key] = self.steps.get(key, 0.0) + ms
+        self._last = time.perf_counter()
 
     def as_json(self) -> dict[str, float]:
         out = {f"{k}_ms": round(v, 1) for k, v in self.steps.items()}
@@ -185,6 +203,23 @@ def _member(model: str, member: int | None) -> int | None:
     return None if KNOWN_MODELS[model].ensemble else 0
 
 
+def _timezone(tz: str | None) -> str | None:
+    """Validated IANA zone name (``Europe/Paris``), or None."""
+    if tz is None:
+        return None
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(422, f"fuseau horaire inconnu : {tz}") from exc
+    return tz
+
+
+def _next_hour(now: datetime) -> datetime:
+    """First full hour at or after ``now``: the first hour of the hourly series."""
+    t = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    return t if t >= now else t + timedelta(hours=1)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is None:
         load_dotenv()
@@ -198,6 +233,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/v1/docs",
         openapi_url="/v1/openapi.json",
     )
+    if settings.clusters is None:
+        # Fails at start-up, not on the first request, if weights.yml is invalid.
+        settings.clusters = cluster_config.load()
     app.state.settings = settings
 
     def open_latest(model: str):
@@ -363,6 +401,94 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         timer.step("derive")
         body = forecast.to_json()
         body["attribution"] = KNOWN_MODELS[model].attribution(run.year)
+        return _cached(request, body, etag, timer)
+
+    @app.get("/v1/clusters/point")
+    def clusters_point(
+        request: Request,
+        lat: Lat,
+        lon: Lon,
+        alt: Annotated[
+            float | None,
+            Query(ge=-500, le=5000, description="Altitude du lieu en m (sinon MNT ou modèle)"),
+        ] = None,
+        tz: Annotated[
+            str | None,
+            Query(
+                description="Fuseau IANA de l'appelant (ex. Europe/Paris) : fixe le minuit "
+                "qui termine la série horaire (fin de J+1). Les heures restent en UTC."
+            ),
+        ] = None,
+        models: Annotated[
+            str | None,
+            Query(
+                description="Modèles à prendre, séparés par des virgules "
+                "(par défaut tous les modèles servis)"
+            ),
+        ] = None,
+    ) -> Response:
+        """Weighted Atger tubing over every model at the point (docs/clusters.md).
+
+        Computed on demand from the latest run of each model, without Redis:
+        about 35 ms of reading and 35 ms of computing per point on the server.
+        Models without a run or whose grid misses the point are listed in
+        ``unavailable_models``; models whose run does not cover the window in
+        ``excluded_models``.
+        """
+        timer = Timer()
+        cfg = settings.clusters
+        tz = _timezone(tz)
+        if models:
+            names = list(dict.fromkeys(m.strip() for m in models.split(",") if m.strip()))
+        else:
+            names = list(settings.models)
+        stores = {m: settings.store(m) for m in names}  # 404 if not served
+        unavailable: list[dict] = []
+        runs: dict[str, datetime] = {}
+        for name, store in stores.items():
+            try:
+                runs[name] = store.latest()[0]
+            except NoRun:
+                unavailable.append({"model": name, "reason": "no published run"})
+        if not runs:
+            raise HTTPException(503, "aucun run disponible pour les modèles demandés")
+        now = settings.clock()
+        # The hourly series starts at the next full hour: the ETag changes with it.
+        etag = _etag(
+            "clusters",
+            *(f"{m}@{runs[m]:%Y%m%dT%H%M}" for m in sorted(runs)),
+            lat,
+            lon,
+            alt,
+            tz,
+            cfg.fingerprint,
+            f"{_next_hour(now):%Y%m%dT%H}",
+        )
+        if (hit := _not_modified(request, etag)) is not None:
+            return hit
+        reads: list[ModelRead] = []
+        for name in runs:
+            try:
+                reads.append(read_model(stores[name], lat, lon))
+            except OutOfDomain:
+                unavailable.append({"model": name, "reason": "point outside the model grid"})
+            except NoRun:  # run removed between latest() and the read
+                unavailable.append({"model": name, "reason": "no published run"})
+        timer.step("read")
+        if not reads:
+            if any(u["reason"].startswith("point outside") for u in unavailable):
+                raise HTTPException(422, "point hors du domaine de tous les modèles demandés")
+            raise HTTPException(503, "aucun run disponible pour les modèles demandés")
+        try:
+            result = cluster_point(
+                reads, lat, lon, cfg, elevation=alt, dem=settings.dem, now=now, tz=tz
+            )
+        except ValueError as exc:  # no model covers the window, no common variable
+            raise HTTPException(503, f"clusters impossibles : {exc}") from exc
+        timer.record(result.timing)
+        body = result.body
+        body["unavailable_models"] = unavailable
+        body["attribution"] = attribution(m["model"] for m in body["models"])
         return _cached(request, body, etag, timer)
 
     return app

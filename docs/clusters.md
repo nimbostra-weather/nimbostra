@@ -6,8 +6,9 @@ et désigner le **scénario le plus probable** affiché sur le météogramme.
 
 Code : `src/clusters/` (`align.py`, `tubing.py`, `engine.py`, `config.py`,
 `bench.py`), paramètres dans `config/weights.yml`, tests dans
-`tests/test_clusters.py`. Pas encore de route d'API ni de cache Redis :
-cette tranche sert à choisir les paramètres et à mesurer le coût.
+`tests/test_clusters.py`. Route d'API : `GET /v1/clusters/point`
+(`docs/api.md`, tests dans `tests/test_api_clusters.py`), calcul à la
+demande, sans cache Redis (coût mesuré sous 0,1 s par point).
 
 ## Décisions déjà prises (rappel)
 
@@ -255,9 +256,10 @@ Si tous les modèles du cluster ne les fournissent pas, la série porte
 
 ## Format de sortie et sourcing
 
-Le moteur (`cluster_point`) renvoie un dictionnaire prêt pour le JSON. La
-route d'API (`/v1/clusters/point`, cache, `tz=`) est pour la tranche
-suivante ; schéma proposé, colonnaire comme les autres routes (les listes
+Le moteur (`cluster_point`) renvoie un dictionnaire prêt pour le JSON,
+servi tel quel par la route `GET /v1/clusters/point` (`docs/api.md`), qui
+ajoute `unavailable_models`, `attribution` et `timing`. Schéma, colonnaire
+comme les autres routes (les listes
 sont alignées sur `times` ou `hourly.times`, toutes les heures en UTC) :
 
 ```json
