@@ -520,8 +520,11 @@ def estimate(plan: RunPlan, rate_per_second: float, mb_per_field: float = 0.6) -
 # consecutive 429 on DescribeCoverage over 35 s while GetCoverage calls succeeded),
 # hence a disk cache so that they are rarely needed. The quotas are counted per
 # calendar minute (2026-12-02: a GetCapabilities at the start of a minute passes much
-# more often), so a 429 waits for the next minute, up to this many times.
-METADATA_429_TRIES = 5
+# more often), but most GetCapabilities still got a 429 on 2026-12-04 with one try per
+# minute. So: quick retries (1, 2, 4, 8, 16, 32 s), each capped at the start of the
+# next minute so that a reset is never overslept, up to this many times (~7 min).
+METADATA_429_TRIES = 15
+METADATA_429_MAX_WAIT = 32.0
 
 
 def get_xml(
@@ -557,7 +560,11 @@ def get_xml(
             if throttled >= tries_429:
                 raise WcsError(f"{operation}: still throttled after {throttled + 1} attempts")
             hint = parse_retry_after(resp)
-            wait = hint if hint is not None else client.seconds_to_next_minute()
+            if hint is not None:
+                wait = hint
+            else:
+                backoff = min(METADATA_429_MAX_WAIT, 2.0**throttled)
+                wait = min(backoff, client.seconds_to_next_minute())
             throttled += 1
             logger.warning("429 on %s, waiting %.0fs", operation, wait)
             client.limiter.pause(wait)

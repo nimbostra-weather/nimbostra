@@ -584,16 +584,22 @@ class ThrottledMetadata(FakeWcs):
         return super().__call__(request)
 
 
-def test_metadata_429_waits_for_each_next_minute_then_fails_cleanly():
+def test_metadata_429_retries_fast_without_overslepping_a_minute_then_fails():
     wcs = ThrottledMetadata()
     client = make_client(wcs)
     clock = client.limiter._clock.__self__
     clock.now = 20.0  # second 20 of a minute
+    waits = []
+    pause = client.limiter.pause
+    client.limiter.pause = lambda s: (waits.append(s), pause(s))
     with pytest.raises(arome_pe.WcsError, match="still throttled"):
         discover(client)
-    # One wait per 429 until just after the next full minute: 00:20 -> 05:00.5.
-    assert clock.now == pytest.approx(300.5, abs=0.5)
+    assert waits[:5] == [1.0, 2.0, 4.0, 8.0, 16.0]
+    # 00:51 + 32 s would pass 01:00: capped at the next minute (+0.5 s).
+    assert waits[5] == pytest.approx(9.5)
+    assert max(waits) <= arome_pe.METADATA_429_MAX_WAIT
     assert wcs.count("GetCapabilities") == arome_pe.METADATA_429_TRIES + 1
+    assert clock.now < 8 * 60
 
 
 def test_capabilities_cache_and_stale_fallback(tmp_path):
@@ -616,7 +622,7 @@ def test_capabilities_cache_and_stale_fallback(tmp_path):
     now[0] += 3600
     throttled = ThrottledMetadata()
     res = discover(make_client(throttled), cache=cache)
-    assert res.run == RUN and throttled.count("GetCapabilities") == 6
+    assert res.run == RUN and throttled.count("GetCapabilities") == arome_pe.METADATA_429_TRIES + 1
 
 
 def test_time_axis_failure_falls_back_to_defaults():
