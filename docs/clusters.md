@@ -69,6 +69,50 @@ fenêtre. Les scénarios d'une fenêtre à l'autre ne se suivent pas (le
 cluster 1 de J+1 n'est pas celui de J+3) ; c'est inhérent au tubing par
 fenêtre.
 
+### Service horaire sur J et J+1
+
+Décision de Lionel (2026-12-04) : **un seul tubing à 3 h avec tous les
+modèles**, puis des séries **horaires** par cluster sur la courte échéance.
+Les segments horaires avec exclusion puis rattachement des modèles (essai
+du 2026-12-03) sont abandonnés.
+
+- **Limite** : de t0 (instant de la requête, arrondi à l'heure suivante)
+  jusqu'à minuit à la fin de J + `until_day` (1 par défaut : aujourd'hui et
+  demain), puis 3 h à partir de J+2. L'API travaille en **UTC** : par
+  défaut, J et minuit sont ceux d'UTC (`hourly.timezone: UTC`).
+  `cluster_point(..., tz="Europe/Paris")` prend le fuseau de l'appelant
+  (futur paramètre `tz=` de la route) pour que « demain minuit » soit le
+  minuit local ; les heures renvoyées restent en UTC et le site les
+  convertit. `until_day: 0` = aujourd'hui seulement, `null` = pas de série
+  horaire.
+- **Membres** : les clusters (appartenance, probabilités) viennent du
+  tubing à 3 h ; la série horaire d'un cluster est la moyenne pondérée de
+  ses membres à chaque heure.
+- **Modèles sans pas horaire** (IFS, IFS-ENS ; pluie d'ARPEGE et PEARP après
+  +48 h de leur run) : valeurs **lissées** depuis leur pas de 3 h —
+  interpolation linéaire pour les grandeurs instantanées, cumul de 3 h
+  réparti également sur ses trois heures pour la pluie (le total est
+  conservé), rafale max de la période de 3 h répétée sur chacune de ses
+  heures. Une valeur lissée pèse `interpolated_weight` (0,5) fois une valeur
+  horaire native dans la moyenne. Chaque série horaire indique les modèles
+  lissés (`smoothed`) et la part du poids qu'ils portent (`smoothed_share`).
+- **Fenêtre** : par défaut, la fenêtre du tubing couvre au moins les heures
+  servies.
+- **Pas de transition** : quand la limite tombe hors de la grille de 3 h
+  (minuit de Paris = 23 h UTC l'hiver), la première valeur à 3 h après la
+  dernière heure (00 h UTC, pluie de 21 h à 00 h) recouvre en partie les
+  dernières heures. Règle simple : le client affiche les heures jusqu'à
+  `hourly.times[-1]`, puis les valeurs à 3 h dont l'heure est postérieure ;
+  le cumul de pluie de ce premier pas « bâtard » couvre 3 h et non 1 h.
+  Accepté par Lionel.
+
+Limites : la distance du tubing est à 3 h, donc deux scénarios qui ne
+diffèrent que par le calage horaire d'un front ne sont pas séparés ; et,
+tant qu'ICON n'est pas là, la série horaire d'un cluster dominé par
+IFS-ENS est surtout du lissage (le `smoothed_share` le montre). Coût mesuré
+(synthétique, six modèles) : ~50 ms pour l'alignement horaire, contre
+~2 ms avant ; à vectoriser si les mesures réelles le confirment.
+
 ### Distance et normalisation
 
 Vecteur fixe proposé : **t2m, pluie sur 3 h, u10, v10, lcc**. `lcc` est
@@ -229,6 +273,7 @@ données sont sur le serveur), fichiers en cache disque :
 2. Nombre de clusters affichés : seuil de probabilité minimal, fusion des
    petits tubes en « autres ».
 3. Fenêtres : longueur, découpage par échéance, grille 6 h au-delà de 144 h.
+   Poids des valeurs lissées dans les séries horaires (`interpolated_weight`).
 4. Échelles et poids des variables de distance ; transformation de la pluie.
 5. Poids des déterministes et `deterministic_boost`.
 6. Correction des biais de modèle si les clusters séparent les modèles.

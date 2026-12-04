@@ -26,6 +26,20 @@ range_decay:
 step_hours: 3
 window_hours: 48
 
+# Hourly series per cluster on the short range (the tubing stays 3-hourly
+# with every model): from the request time t0 to midnight local time at the
+# end of day J + until_day (1: today and tomorrow, 3-hourly from J+2;
+# 0: today only; null: none). A model without an
+# hourly step there (IFS, IFS-ENS, PEARP/ARPEGE precipitation after +48 h) is
+# smoothed from its 3 h values and weighs interpolated_weight times a native
+# hourly value in the cluster means.
+hourly:
+  until_day: 1
+  interpolated_weight: 0.5
+  # Zone of the midnight limit. The API works in UTC; a request may give the
+  # caller's zone (e.g. Europe/Paris for the web site) instead.
+  timezone: UTC
+
 # Distance: fixed vector of variables present in every model.
 # weight: share in the squared distance; scale: value of one "unit" of
 # difference (after the precipitation transform for precip3h).

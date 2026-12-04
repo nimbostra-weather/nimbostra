@@ -28,6 +28,14 @@ class ClusterConfig:
     decay_floor: float = 0.5
     step_hours: int = 3
     window_hours: int = 48
+    # Hourly series per cluster: from the request time to midnight (local) at
+    # the end of day J + ``hourly_until_day`` (0 = today only, None = none),
+    # 3-hourly after. Values smoothed from a coarser step weigh
+    # ``interpolated_weight`` times a native hourly value in the means.
+    hourly_until_day: int | None = 1
+    interpolated_weight: float = 0.5
+    # Zone of "midnight" for the hourly limit; the API may pass the caller's zone.
+    timezone: str = "UTC"
     precip_transform: str = "sqrt"
     variables: dict[str, DistanceVariable] = field(
         default_factory=lambda: {
@@ -52,6 +60,10 @@ class ClusterConfig:
             raise ValueError("central_variance_fraction must be in (0, 1]")
         if not 0 <= self.decay_start < 1 or not 0 < self.decay_floor <= 1:
             raise ValueError("range_decay: start in [0, 1), floor in (0, 1]")
+        if self.hourly_until_day is not None and self.hourly_until_day < 0:
+            raise ValueError("hourly_until_day must be >= 0 or null")
+        if not 0 < self.interpolated_weight <= 1:
+            raise ValueError("interpolated_weight must be in (0, 1]")
         if self.step_hours <= 0 or self.window_hours < self.step_hours:
             raise ValueError("step_hours > 0 and window_hours >= step_hours")
         for name, v in self.variables.items():
@@ -106,6 +118,11 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         "decay": [cfg.decay_start, cfg.decay_floor],
         "step": cfg.step_hours,
         "window": cfg.window_hours,
+        "hourly": [
+            cfg.hourly_until_day,
+            cfg.interpolated_weight,
+            cfg.timezone,
+        ],
         "transform": cfg.precip_transform,
         "variables": {k: [v.weight, v.scale] for k, v in sorted(cfg.variables.items())},
         "tubing": [cfg.central_variance_fraction, cfg.central_std, cfg.central_radius],
@@ -119,10 +136,15 @@ def _opt_float(value) -> float | None:
     return None if value is None else float(value)
 
 
+def _opt_int(value) -> int | None:
+    return None if value is None else int(value)
+
+
 def from_dict(data: dict) -> ClusterConfig:
     decay = data.get("range_decay") or {}
     distance = data.get("distance") or {}
     tubing = data.get("tubing") or {}
+    hourly = data.get("hourly") or {}
     kwargs: dict = {
         "model_weights": {k: float(v) for k, v in (data.get("models") or {}).items()},
         "deterministic_boost": float(data.get("deterministic_boost", 1.0)),
@@ -130,6 +152,9 @@ def from_dict(data: dict) -> ClusterConfig:
         "decay_floor": float(decay.get("floor", 0.5)),
         "step_hours": int(data.get("step_hours", 3)),
         "window_hours": int(data.get("window_hours", 48)),
+        "hourly_until_day": _opt_int(hourly.get("until_day", 1)),
+        "interpolated_weight": float(hourly.get("interpolated_weight", 0.5)),
+        "timezone": str(hourly.get("timezone", "UTC")),
         "precip_transform": str(distance.get("precip_transform", "sqrt")),
         "central_variance_fraction": float(tubing.get("central_variance_fraction", 0.5)),
         "central_std": _opt_float(tubing.get("central_std")),

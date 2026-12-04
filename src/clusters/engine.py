@@ -19,7 +19,8 @@ import hashlib
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
@@ -154,6 +155,44 @@ class Aligned:
     providers: dict[str, set[str]]
     models: list[dict]
     excluded: list[dict]
+    hourly: Hourly | None = None
+
+
+@dataclass
+class Hourly:
+    """Hourly series of the members on the short range: arrays are (member, hour).
+
+    ``native`` is True where the model has the value at that hour, False where
+    it was smoothed from a coarser step.
+    """
+
+    times: list[datetime]
+    fields: dict[str, np.ndarray]
+    native: dict[str, np.ndarray]
+
+
+def hourly_times(now: datetime, config: ClusterConfig, tz: str | None = None) -> list[datetime]:
+    """Hours (UTC) from ``now`` (rounded up to the hour) to midnight at the end of
+    day J + ``hourly_until_day``, J being the date of ``now`` in time zone ``tz``.
+
+    ``tz`` (IANA name, e.g. Europe/Paris) defaults to ``config.timezone`` (UTC):
+    the API works in UTC and can pass the caller's zone so that "tomorrow
+    midnight" is the local one. ``hourly_until_day`` 1 (default): hourly through
+    today and tomorrow, 3-hourly from the day after (J+2).
+    """
+    if config.hourly_until_day is None:
+        return []
+    zone = ZoneInfo(tz or config.timezone)
+    day = now.astimezone(zone).date() + timedelta(days=config.hourly_until_day + 1)
+    end = datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+    t = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    if t < now:
+        t += timedelta(hours=1)
+    out = []
+    while t <= end:
+        out.append(t)
+        t += timedelta(hours=1)
+    return out
 
 
 def _transform(values: np.ndarray, how: str) -> np.ndarray:
@@ -171,16 +210,32 @@ def align_members(
     *,
     start: datetime | None = None,
     end: datetime | None = None,
+    now: datetime | None = None,
+    tz: str | None = None,
 ) -> Aligned:
+    """Members of every model covering the window, on its 3-hourly grid.
+
+    Also builds the hourly series from ``now`` (the request time; default: one
+    hour after the latest run) to the end of local day J+1 (``hourly_times``).
+    The default window lasts ``window_hours`` and at least covers those hours.
+    """
     step = config.step_hours
+    latest = max(r.run for r in reads)
     if start is None:
-        start = max(r.run for r in reads) + timedelta(hours=step)
+        start = latest + timedelta(hours=step)
+    if now is None:
+        now = latest + timedelta(hours=1)
+    hours = hourly_times(now, config, tz)
     if end is None:
         end = start + timedelta(hours=config.window_hours)
+        if hours:
+            end = max(end, hours[-1] + timedelta(hours=step - 1))
     grid = align.time_grid(start, end, step)
     if not grid:
         raise ValueError("empty window")
     used_models = {r.model for r in reads}
+    h_parts: dict[str, list[np.ndarray]] = {}
+    h_native: dict[str, list[np.ndarray]] = {}
     members: list[Member] = []
     parts: dict[str, list[np.ndarray]] = {}
     providers: dict[str, set[str]] = {}
@@ -230,6 +285,11 @@ def align_members(
             elif not np.all(np.isnan(values)):
                 providers.setdefault(name, set()).add(r.model)
             parts.setdefault(name, []).append(values)
+        if hours:
+            hourly = _hourly_fields(s, t2m, r, hours, n, step)
+            for name, (values, native) in hourly.items():
+                h_parts.setdefault(name, []).append(values)
+                h_native.setdefault(name, []).append(native)
         members += [
             Member(r.model, m, weight, not r.ensemble)
             for m, k in zip(r.members, keep, strict=True)
@@ -250,7 +310,37 @@ def align_members(
     if not members:
         raise ValueError("no model covers the window")
     stacked = {k: np.concatenate(v, axis=0) for k, v in parts.items()}
-    return Aligned(grid, members, stacked, providers, models, excluded)
+    hourly = None
+    if hours:
+        hourly = Hourly(
+            hours,
+            {k: np.concatenate(v, axis=0) for k, v in h_parts.items()},
+            {k: np.concatenate(v, axis=0) for k, v in h_native.items()},
+        )
+    return Aligned(grid, members, stacked, providers, models, excluded, hourly)
+
+
+def _hourly_fields(
+    s: dict[str, np.ndarray],
+    t2m: np.ndarray | None,
+    r: ModelRead,
+    hours: list[datetime],
+    n: int,
+    step: int,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Hourly (values, native) of one model's kept members; NaN where absent."""
+    empty = (np.full((n, len(hours)), np.nan), np.zeros((n, len(hours)), dtype=bool))
+    out = {}
+    sources = {"t2m": t2m, **{k: s.get(k) for k in ("u10", "v10", "lcc", "tcc")}}
+    for name, values in sources.items():
+        out[name] = empty if values is None else align.hourly_instant(values, r.times, hours, step)
+    rain = align.total_precipitation(s)
+    out["precip"] = (
+        empty if rain is None else align.hourly_precipitation(rain, r.times, r.run, hours, step)
+    )
+    g = align.gust(s)
+    out["gust"] = empty if g is None else align.hourly_max(g, r.times, hours, step)
+    return out
 
 
 @dataclass
@@ -338,7 +428,61 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
     by_model: dict[str, int] = {}
     for i in idx:
         by_model[members[i].model] = by_model.get(members[i].model, 0) + 1
-    return {"size": len(idx), "by_model": by_model, "series": series}
+    out = {"size": len(idx), "by_model": by_model, "series": series}
+    if a.hourly is not None:
+        out["hourly"] = summarise_hourly(idx, a.hourly, w, config, [members[i] for i in idx])
+    return out
+
+
+def summarise_hourly(
+    idx: np.ndarray, h: Hourly, w: np.ndarray, config: ClusterConfig, members: list[Member]
+) -> dict:
+    """Hourly weighted means of one cluster; smoothed values weigh ``interpolated_weight``.
+
+    Each series says which models of the cluster were smoothed from a coarser
+    step there (``smoothed``) and the share of the weight they carry.
+    """
+    f = {k: v[idx] for k, v in h.fields.items()}
+    nat = {k: v[idx] for k, v in h.native.items()}
+
+    def weights(name: str) -> np.ndarray:
+        factor = np.where(nat[name], 1.0, config.interpolated_weight)
+        return w[:, None] * np.where(np.isnan(f[name]), 0.0, factor)
+
+    def mean(values: np.ndarray, ww: np.ndarray) -> np.ndarray:
+        den = ww.sum(axis=0)
+        num = np.where(ww > 0, values, 0.0) * ww
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(den > 0, num.sum(axis=0) / den, np.nan)
+
+    series = {}
+
+    def put(name: str, values: np.ndarray, source: str) -> None:
+        ww = weights(source)
+        entry = {"units": DISPLAY_UNITS[name], "values": _round(mean(values, ww))}
+        smoothed_rows = ~nat[source] & ~np.isnan(f[source])
+        smoothed = sorted({members[i].model for i in np.nonzero(smoothed_rows.any(axis=1))[0]})
+        if smoothed:
+            total = ww.sum()
+            entry["smoothed"] = smoothed
+            entry["smoothed_share"] = (
+                round(float(ww[smoothed_rows].sum() / total), 2) if total else None
+            )
+        series[name] = entry
+
+    put("temperature", f["t2m"], "t2m")
+    put("precipitation", f["precip"], "precip")
+    put("wind_speed", derived.wind_speed(f["u10"], f["v10"]), "u10")
+    ww = weights("u10")
+    u, v = mean(f["u10"], ww), mean(f["v10"], ww)
+    series["wind_direction"] = {
+        "units": DISPLAY_UNITS["wind_direction"],
+        "values": _round(derived.wind_direction(u, v)),
+    }
+    put("wind_gust", f["gust"], "gust")
+    put("cloud_l", f["lcc"], "lcc")
+    put("cloud_total", f["tcc"], "tcc")
+    return series
 
 
 @dataclass
@@ -358,11 +502,13 @@ def cluster_point(
     dem: Callable[[float, float], float | None] | None = None,
     start: datetime | None = None,
     end: datetime | None = None,
+    now: datetime | None = None,
+    tz: str | None = None,
 ) -> ClusterResult:
     timing: dict[str, float] = {}
     t0 = time.perf_counter()
     target, source = target_elevation(reads, lat, lon, elevation=elevation, dem=dem)
-    a = align_members(reads, config, target, start=start, end=end)
+    a = align_members(reads, config, target, start=start, end=end, now=now, tz=tz)
     t1 = time.perf_counter()
     timing["align_ms"] = (t1 - t0) * 1000
     feats = features(a, config)
@@ -403,6 +549,14 @@ def cluster_point(
             "step_hours": config.step_hours,
         },
         "times": [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in a.times],
+        "hourly": None
+        if a.hourly is None
+        else {
+            "times": [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in a.hourly.times],
+            "until_day": config.hourly_until_day,
+            "timezone": tz or config.timezone,
+            "interpolated_weight": config.interpolated_weight,
+        },
         "models": a.models,
         "excluded_models": a.excluded,
         "distance": {

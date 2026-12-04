@@ -107,3 +107,88 @@ def gust(series: dict[str, np.ndarray]) -> np.ndarray | None:
     if "gust_u10" in series and "gust_v10" in series:
         return derived.wind_speed(series["gust_u10"], series["gust_v10"])
     return None
+
+
+# --------------------------------------------------------------------------- hourly service
+# Hourly series per member for the short range. A model without a value at an
+# hour gets one smoothed from its coarser steps, flagged ``native=False`` so the
+# cluster means can give it a lower weight.
+
+
+def _known_neighbours(t_known: np.ndarray, h: float, max_gap: float) -> tuple[int, int] | None:
+    """Indices of the known times around ``h`` (equal if exact), None if too far apart."""
+    i = int(np.searchsorted(t_known, h, side="left"))
+    if i < t_known.size and t_known[i] == h:
+        return i, i
+    if i == 0 or i == t_known.size or t_known[i] - t_known[i - 1] > max_gap:
+        return None
+    return i - 1, i
+
+
+def hourly_instant(
+    values: np.ndarray, times: Sequence[datetime], hours: Sequence[datetime], max_gap_hours: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """(member, hour) values and native mask: exact value, else linear in time between
+    the surrounding stored values if at most ``max_gap_hours`` apart, else NaN."""
+    t = np.array([x.timestamp() for x in times])
+    out = np.full((values.shape[0], len(hours)), np.nan)
+    native = np.zeros(out.shape, dtype=bool)
+    for m in range(values.shape[0]):
+        ok = ~np.isnan(values[m])
+        tk, vk = t[ok], values[m, ok]
+        for j, h in enumerate(hours):
+            nb = _known_neighbours(tk, h.timestamp(), max_gap_hours * 3600)
+            if nb is None:
+                continue
+            a, b = nb
+            if a == b:
+                out[m, j], native[m, j] = vk[a], True
+            else:
+                x = (h.timestamp() - tk[a]) / (tk[b] - tk[a])
+                out[m, j] = vk[a] + x * (vk[b] - vk[a])
+    return out, native
+
+
+def hourly_precipitation(
+    per_step: np.ndarray,
+    times: Sequence[datetime],
+    run: datetime,
+    hours: Sequence[datetime],
+    max_gap_hours: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """(member, hour) amounts over the hour ending at each time, and native mask.
+
+    The total since the run start is known at each stored time with a value
+    (0 at the run start); it is interpolated linearly in between, so a 3 h
+    amount is spread evenly over its three hours. Native when both ends of the
+    hour are stored times.
+    """
+    m = per_step.shape[0]
+    known = ~np.isnan(per_step)
+    total = np.where(known, np.cumsum(np.where(known, per_step, 0.0), axis=1), np.nan)
+    t = [run, *(x for x in times if x != run)]
+    cols = [np.zeros(m), *(total[:, i] for i, x in enumerate(times) if x != run)]
+    cum = np.stack(cols, axis=1)
+    edges = [hours[0] - timedelta(hours=1), *hours]
+    c, n = hourly_instant(cum, t, edges, max_gap_hours)
+    amount = np.maximum(c[:, 1:] - c[:, :-1], 0.0)
+    return amount, n[:, 1:] & n[:, :-1]
+
+
+def hourly_max(
+    values: np.ndarray, times: Sequence[datetime], hours: Sequence[datetime], max_gap_hours: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Hourly maximum: the stored value at the hour, else the next stored value within
+    ``max_gap_hours`` (the maximum over the longer step that contains the hour)."""
+    t = np.array([x.timestamp() for x in times])
+    out = np.full((values.shape[0], len(hours)), np.nan)
+    native = np.zeros(out.shape, dtype=bool)
+    for m in range(values.shape[0]):
+        ok = ~np.isnan(values[m])
+        tk, vk = t[ok], values[m, ok]
+        for j, h in enumerate(hours):
+            i = int(np.searchsorted(tk, h.timestamp(), side="left"))
+            if i < tk.size and tk[i] - h.timestamp() < max_gap_hours * 3600:
+                out[m, j] = vk[i]
+                native[m, j] = tk[i] == h.timestamp()
+    return out, native

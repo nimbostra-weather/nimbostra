@@ -19,6 +19,9 @@ from clusters.engine import (
     features,
     read_models,
 )
+from clusters.engine import (
+    hourly_times as align_hourly_times,
+)
 from point.reader import RunStore
 
 H = timedelta(hours=1)
@@ -424,3 +427,88 @@ def test_read_models_and_cluster_from_zarr(tmp_path):
     assert body["window"]["start"] == "2026-12-03T03:00:00Z"
     assert body["distance"]["variables"] == ["t2m", "precip3h", "u10", "v10", "lcc"]
     assert body["clusters"][0]["series"]["precipitation"]["values"][0] == pytest.approx(0.6)
+
+
+# --------------------------------------------------------------------------- hourly service
+
+
+def test_hourly_instant_interpolates_coarse_steps():
+    times = [RUN + i * 3 * H for i in range(3)]
+    v = np.array([[0.0, 3.0, 9.0]])
+    hours = [RUN + i * H for i in range(1, 8)]
+    out, native = align.hourly_instant(v, times, hours, 3)
+    assert out[0, :6].tolist() == pytest.approx([1, 2, 3, 5, 7, 9])
+    assert native[0].tolist() == [False, False, True, False, False, True, False]
+    assert np.isnan(out[0, 6])  # past the last stored time
+
+
+def test_hourly_precipitation_spreads_three_hour_amounts():
+    three = [RUN + i * 3 * H for i in range(3)]
+    per3 = np.array([[np.nan, 3.0, 6.0]])
+    hours = [RUN + i * H for i in range(1, 7)]
+    out, native = align.hourly_precipitation(per3, three, RUN, hours, 3)
+    assert out[0].tolist() == pytest.approx([1, 1, 1, 2, 2, 2])
+    assert not native.any()
+    hourly = [RUN + i * H for i in range(7)]
+    per1 = np.array([[np.nan, 1, 2, 3, 4, 5, 6.0]])
+    out, native = align.hourly_precipitation(per1, hourly, RUN, hours, 3)
+    assert out[0].tolist() == pytest.approx([1, 2, 3, 4, 5, 6]) and native.all()
+
+
+def test_hourly_max_uses_containing_step():
+    times = [RUN + i * 3 * H for i in range(3)]
+    v = np.array([[np.nan, 10.0, 14.0]])
+    out, native = align.hourly_max(v, times, [RUN + i * H for i in range(1, 7)], 3)
+    assert out[0].tolist() == [10, 10, 10, 14, 14, 14]
+    assert native[0].tolist() == [False, False, True, False, False, True]
+
+
+def test_hourly_times_until_midnight_end_of_tomorrow_utc_by_default():
+    cfg = config.ClusterConfig()
+    now = datetime(2026, 12, 3, 20, 30, tzinfo=UTC)
+    hours = align_hourly_times(now, cfg)
+    assert hours[0] == datetime(2026, 12, 3, 21, tzinfo=UTC)
+    assert hours[-1] == datetime(2026, 12, 5, 0, tzinfo=UTC)
+
+
+def test_hourly_times_until_midnight_end_of_tomorrow_local():
+    cfg = replace(config.ClusterConfig(), timezone="Europe/Paris", fingerprint="")
+    # t0 = 3 Dec 20:30 UTC (21:30 Paris): hourly from 21 UTC to 5 Dec 00:00 Paris (4 Dec 23 UTC).
+    now = datetime(2026, 12, 3, 20, 30, tzinfo=UTC)
+    hours = align_hourly_times(now, cfg)
+    assert hours[0] == datetime(2026, 12, 3, 21, tzinfo=UTC)
+    assert hours[-1] == datetime(2026, 12, 4, 23, tzinfo=UTC)
+    # Summer time: 5 Jul 00:00 Paris = 4 Jul 22 UTC.
+    summer = align_hourly_times(datetime(2026, 7, 3, 6, tzinfo=UTC), cfg)
+    assert summer[0].hour == 6 and summer[-1] == datetime(2026, 7, 4, 22, tzinfo=UTC)
+    today = replace(cfg, hourly_until_day=0, fingerprint="")
+    assert align_hourly_times(now, today)[-1] == datetime(2026, 12, 3, 23, tzinfo=UTC)
+    off = replace(cfg, hourly_until_day=None, fingerprint="")
+    assert align_hourly_times(now, off) == []
+
+
+def test_cluster_hourly_series_weights_native_values_more():
+    # AROME-PE hourly at 4 degC, IFS-ENS 3-hourly at 10 degC, one cluster.
+    cfg = replace(config.ClusterConfig(), central_variance_fraction=1.0, fingerprint="")
+    tz = "Europe/Paris"
+    reads = [
+        _read("arome-pe", range(25), last=51, t2m=4.0),
+        _read("ifs-ens", range(1, 51), step=3, last=144, t2m=10.0),
+    ]
+    # t0 = 01 UTC on 3 Dec: hourly until 4 Dec 23 UTC (midnight Paris), 47 hours.
+    now = RUN + H
+    body = cluster_point(reads, 45.9, 6.1, cfg, now=now, end=RUN + 36 * H, tz=tz).body
+    assert body["hourly"]["times"][0] == "2026-12-03T01:00:00Z"
+    assert body["hourly"]["times"][-1] == "2026-12-04T23:00:00Z"
+    assert len(body["hourly"]["times"]) == 47
+    (c,) = body["clusters"]
+    t = c["hourly"]["temperature"]
+    # Both models weigh 1 (window end +36 h, no range decay). At 03 UTC both are native: mean 7. At 01 UTC IFS-ENS
+    # is smoothed (weight 0.5): (4 * 1 + 10 * 0.5) / 1.5 = 6.
+    assert t["values"][2] == pytest.approx(7.0)
+    assert t["values"][0] == pytest.approx(6.0)
+    assert t["smoothed"] == ["ifs-ens"]
+    # Precipitation: 0.5 mm per hour for both, smoothing keeps the amounts.
+    assert c["hourly"]["precipitation"]["values"] == pytest.approx([0.5] * 47)
+    # The 3-hourly series of the tubing are unchanged.
+    assert c["series"]["temperature"]["values"][0] == pytest.approx(7.0)
