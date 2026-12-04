@@ -197,7 +197,8 @@ def test_range_factor_decays_at_end_of_range():
 
 def test_criterion_switch():
     cfg = config.ClusterConfig()
-    assert cfg.criterion == "fraction=0.5"
+    assert cfg.criterion == "radius=2"
+    assert config.load().criterion == "radius=2" and config.load().centering == "none"
     r = cfg.with_criterion("radius=1.5")
     assert r.criterion == "radius=1.5" and r.fingerprint != cfg.fingerprint
     assert r.with_criterion("std=0.4").criterion == "std=0.4"
@@ -633,3 +634,21 @@ def test_distance_uses_total_precipitation_of_every_model(model, stored):
     series = {k: np.full((1, 2), v) for k, v in stored.items()}
     total = align.total_precipitation(series)
     assert total.tolist() == [[3.5, 3.5]]  # all phases, water equivalent, never rain alone
+
+
+def test_small_tubes_grouped_in_others():
+    rng = np.random.default_rng(8)
+    # 48 members around 5 degC, two far above and two far below: one main
+    # cluster and two tubes of 4 % each, grouped in "others".
+    t = np.concatenate([rng.normal(5, 0.3, 46), [15, 16, -5, -6]])
+    reads = [_read("ifs-ens", range(1, 51), step=3, last=144, t2m=t)]
+    window = {"start": RUN + 3 * H, "end": RUN + 36 * H}
+    body = cluster_point(reads, 45.9, 6.1, config.ClusterConfig(), **window).body
+    others = [c for c in body["clusters"] if c["kind"] == "others"]
+    assert len(others) == 1 and others[0]["tubes"] >= 2
+    assert all(c["probability"] >= 0.05 for c in body["clusters"] if c["kind"] == "tube")
+    assert sum(c["probability"] for c in body["clusters"]) == pytest.approx(1.0, abs=0.01)
+    assert body["clusters"][body["most_likely"]]["kind"] == "central"
+    raw = replace(config.ClusterConfig(), min_probability=0.0, fingerprint="")
+    body = cluster_point(reads, 45.9, 6.1, raw, **window).body
+    assert not any(c["kind"] == "others" for c in body["clusters"])

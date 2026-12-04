@@ -63,7 +63,9 @@ class ClusterConfig:
     )
     central_variance_fraction: float = 0.5
     central_std: float | None = None
-    central_radius: float | None = None
+    central_radius: float | None = 2.0
+    # Tubes below this probability are grouped in one "others" entry (0: never).
+    min_probability: float = 0.05
     # model -> (member number, model whose presence makes it a duplicate)
     duplicates: dict[str, tuple[int, str]] = field(default_factory=lambda: {"ifs-ens": (0, "ifs")})
     fingerprint: str = ""
@@ -73,6 +75,8 @@ class ClusterConfig:
             raise ValueError(f"centering must be one of {CENTERINGS}")
         if self.precip_transform not in TRANSFORMS:
             raise ValueError(f"precip_transform must be one of {TRANSFORMS}")
+        if not 0 <= self.min_probability < 1:
+            raise ValueError("min_probability must be in [0, 1)")
         if not 0 < self.central_variance_fraction <= 1:
             raise ValueError("central_variance_fraction must be in (0, 1]")
         if not 0 <= self.decay_start < 1 or not 0 < self.decay_floor <= 1:
@@ -175,6 +179,7 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         "dry": cfg.dry_threshold,
         "variables": {k: [v.weight, v.scale] for k, v in sorted(cfg.variables.items())},
         "tubing": [cfg.central_variance_fraction, cfg.central_std, cfg.central_radius],
+        "min_probability": cfg.min_probability,
         "duplicates": {k: list(v) for k, v in sorted(cfg.duplicates.items())},
     }
     raw = json.dumps(payload, sort_keys=True).encode()
@@ -208,7 +213,8 @@ def from_dict(data: dict) -> ClusterConfig:
         "dry_threshold": float(distance.get("dry_threshold", 0.1)),
         "central_variance_fraction": float(tubing.get("central_variance_fraction", 0.5)),
         "central_std": _opt_float(tubing.get("central_std")),
-        "central_radius": _opt_float(tubing.get("central_radius")),
+        "central_radius": _opt_float(tubing.get("central_radius", 2.0)),
+        "min_probability": float(tubing.get("min_probability", 0.05)),
     }
     if data.get("families"):
         kwargs["families"] = {

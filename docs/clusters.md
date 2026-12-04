@@ -229,13 +229,23 @@ bimodal à trois modèles (70 % à 5 °C, 30 % à 12 °C), le critère de 50 % d
 variance laisse 9 membres « chauds » dans le cluster central, dont la
 moyenne passe à 5,8 °C au lieu de 5,0 °C ; l'écart-type absolu de 0,25 en
 laisse 1 (5,1 °C) ; le rayon de 1 aucun. Le critère de
-rayon absolu n'a pas ce défaut. **Choix ouvert, à trancher sur données
-réelles** avec `python -m clusters.bench --criterion ...`.
+rayon absolu n'a pas ce défaut. **Choix de Lionel (2026-12-04)** : rayon
+absolu `central_radius: 2.0` par défaut, sans centrage par famille, à
+revoir sur des situations perturbées (`--criterion` du banc).
 
 Autre risque : sur données sans structure (bruit), les tubes de rayon R
 fragmentent un mode en plusieurs tubes et le nombre de clusters explose
-(10 à 70 sur données synthétiques). Il faudra sans doute fusionner ou
-regrouper en « autres » les tubes de probabilité < 5 % pour l'affichage.
+(10 à 70 sur données synthétiques). D'où le regroupement ci-dessous.
+
+**Regroupement « autres »** (`tubing.min_probability`, 0,05 par défaut,
+0 pour le désactiver) : quand au moins deux tubes ont une probabilité
+inférieure au seuil, ils sont remplacés par une seule entrée
+`kind: "others"` qui porte la somme de leurs probabilités, le nombre de
+tubes regroupés (`tubes`), leurs extrêmes, et la moyenne pondérée de
+l'union de leurs membres (mêmes séries et même sourcing qu'un tube). Un
+tube isolé sous le seuil reste tel quel (rien à regrouper), et le cluster
+le plus probable n'est jamais regroupé. « autres » n'est jamais le
+scénario le plus probable (`most_likely`).
 
 ### Variables hors distance
 
@@ -354,10 +364,21 @@ python -m clusters.bench --models ifs-ens,pearp --points 30 --repeat 0 --bias \
     --centering none --centering family
 ```
 
-**Avis provisoire** : le critère relatif est en cause dans tous les cas ;
-passer au rayon absolu est probablement nécessaire. Le centrage par famille
-et la correction d'altitude (gradient moins fort, ou limité, par
-inversion) restent à départager avec `--bias` sur données réelles.
+**Résultat du banc comparatif** (Lionel, 2026-12-04, IFS-ENS + PEARP,
+62 cas, tous secs) :
+
+- Écart de t2m entre modèles, médiane : 0,51 °C corrigé, 0,55 °C brut. La
+  correction d'altitude n'est **pas** la cause générale du biais. Exception
+  à Annecy (orographie 804 m vs 621 m, inversion) : 0,5 °C brut → 1,7 °C
+  corrigé. Un gradient réduit ou plafonné par inversion reste à étudier
+  (option `--lapse` à faire si demandé).
+- Nébulosité basse : 21 % contre 2 %, un vrai désaccord entre modèles, pas
+  un biais à retirer : pas de centrage par famille.
+- Nombre de clusters : `fraction=0.5` 8 à 13 ; `radius=2` (poids pluie 3,
+  lcc 2) ~3 ; `radius=3` ~1.
+
+**Retenu (Lionel, 2026-12-04)** : rayon absolu 2, pas de centrage, tubes
+< 5 % regroupés. À remesurer par temps perturbé et avec les six modèles.
 
 ## Risque principal à vérifier sur données réelles
 
@@ -418,12 +439,43 @@ données sont sur le serveur), fichiers en cache disque :
   compris (`sync; echo 3 > /proc/sys/vm/drop_caches` en root avant le banc
   pour une vraie première lecture).
 
+## Piste future : t2m et champs synoptiques au-delà de 48 h
+
+Idée de Lionel (2026-12-04, à réfléchir, rien de codé) : la t2m est
+dominée par les effets locaux (inversions, altitude, nébulosité) et par les
+biais de chaque modèle ; au-delà de ~48 h, les champs synoptiques
+(géopotentiel à 500 hPa, pression au niveau de la mer, température à
+850 hPa) décrivent mieux le scénario. Piste : distance par fenêtre, t2m
+remplacée ou allégée au-delà de 48 h au profit de `z500`, `mslp`, `t850`,
+calculés sur une petite zone autour du point plutôt qu'au seul point.
+
+Ce que chaque modèle fournit (état du dépôt au 2026-12-04) :
+
+| Modèle | `mslp` stocké | Niveaux pression stockés | Disponible à la source |
+|--------|---------------|--------------------------|------------------------|
+| AROME | non (absent de SP1/SP2) | aucun | paquets en altitude, à vérifier |
+| AROME-PE | oui | aucun | WCS `pressure(..)`, à vérifier par indicateur |
+| ARPEGE | oui | aucun | paquets en altitude, à vérifier |
+| PEARP | oui (`prmsl`) | aucun | fichiers data.gouv, à vérifier |
+| IFS | oui (`msl`) | aucun | open data : z, gh, t, u, v, q, r, w, vo, d sur 1000 à 10 hPa |
+| IFS-ENS | oui (`msl`) | aucun | idem (membres perturbés `enfo`) |
+
+Source ECMWF : [page open data](https://www.ecmwf.int/en/forecasts/datasets/open-data)
+(niveaux 1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 50,
+10 hPa, mêmes paramètres pour `oper` et `enfo`). Pour Météo-France, la
+description technique des paquets n'est plus à l'adresse connue : à
+vérifier avant de décider. Le groupe `pressure` du Zarr est prévu
+(`zarr_writer`) mais aucune chaîne d'ingestion ne l'alimente encore.
+Seule `mslp` est donc utilisable tout de suite, et pas pour AROME : la
+sortir de la distance pour AROME ou ingérer les niveaux pression serait
+une nouvelle décision.
+
 ## Choix ouverts (résumé)
 
-1. Critère du cluster central : fraction de variance (Atger), écart-type
-   absolu, ou rayon absolu (mon avis : rayon, à confirmer sur données).
-2. Nombre de clusters affichés : seuil de probabilité minimal, fusion des
-   petits tubes en « autres ».
+1. Critère du cluster central : rayon absolu 2 retenu (2026-12-04), à
+   revoir en situation perturbée.
+2. Nombre de clusters affichés : tubes < 5 % regroupés en « autres »
+   (retenu 2026-12-04), seuil à ajuster à l'usage.
 3. Fenêtres : longueur, découpage par échéance, grille 6 h au-delà de 144 h.
    Poids des valeurs lissées dans les séries horaires (`interpolated_weight`).
 4. Échelles et poids des variables de distance ; transformation de la pluie.
