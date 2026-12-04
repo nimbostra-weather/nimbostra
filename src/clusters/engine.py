@@ -618,7 +618,15 @@ def cluster_point(
         {"kind": "central", "probability": round(central_share, 3)}
         | summarise(tb.central, a, config, a.members)
     ]
+    best = max([central_share, *tube_shares])
+    small = [
+        (t, p)
+        for t, p in zip(tb.tubes, tube_shares, strict=True)
+        if p < config.min_probability and p < best
+    ]
     for tube, share in zip(tb.tubes, tube_shares, strict=True):
+        if config.min_probability > 0 and any(tube is t for t, _ in small) and len(small) > 1:
+            continue
         ext = a.members[tube.extreme]
         clusters.append(
             {
@@ -629,7 +637,24 @@ def cluster_point(
             }
             | summarise(tube.members, a, config, a.members)
         )
-    order = sorted(range(len(clusters)), key=lambda k: -clusters[k]["probability"])
+    if len(small) > 1:
+        # Tubes below min_probability are grouped: one "others" entry, shown
+        # after the scenarios, with the extremes it gathers.
+        idx = np.unique(np.concatenate([t.members for t, _ in small]))
+        clusters.append(
+            {
+                "kind": "others",
+                "probability": round(sum(p for _, p in small), 3),
+                "tubes": len(small),
+                "extremes": [
+                    {"model": a.members[t.extreme].model, "member": a.members[t.extreme].number}
+                    for t, _ in small
+                ],
+            }
+            | summarise(idx, a, config, a.members)
+        )
+    candidates = [k for k, c in enumerate(clusters) if c["kind"] != "others"]
+    order = sorted(candidates, key=lambda k: -clusters[k]["probability"])
     timing["summary_ms"] = (time.perf_counter() - t2) * 1000
     body = {
         "point": {"lat": lat, "lon": lon},

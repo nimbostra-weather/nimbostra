@@ -46,6 +46,10 @@ hourly:
 # weight: share in the squared distance; scale: value of one "unit" of
 # difference (after the precipitation transform for precip3h).
 distance:
+  # none: raw values (default). family: anomalies from each family's mean,
+  # which removes a family's offset but also hides real disagreements (low
+  # cloud 21 % vs 2 % at Annecy on 2026-12-04): bench option only.
+  centering: none
   precip_transform: sqrt   # sqrt | log1p | none, applied to the 3 h amounts in mm
   # 3 h steps dry for every member (below this, mm) leave the distance, so a
   # dry window is not diluted by zeros.
@@ -57,16 +61,19 @@ distance:
     v10: {weight: 0.5, scale: 3.0}       # m s-1
     lcc: {weight: 2.0, scale: 30.0}      # %; weight 2 (Lionel)
 
-# Atger tubing. Central cluster: members nearest to the ensemble mean, added
-# while the cluster variance stays below `central_variance_fraction` of the
-# total variance; or, if `central_std` is set (normalised units), while the
-# cluster standard deviation stays below it (Atger's "seasonal" variant); or,
-# if `central_radius` is set, every member within that distance of the mean.
-# Priority: radius, then std, then fraction. To be chosen from the measures.
+# Atger tubing. Central cluster: by default every member within
+# `central_radius` of the ensemble mean (absolute, normalised units: 2 is
+# about 4 degC of lasting t2m difference alone). Chosen on 2026-12-04 from
+# the first real measures: the relative criteria (fraction of the variance,
+# Atger's default, or std) split calm-weather noise into 8-13 clusters.
+# Set `central_radius: null` to use `central_std`, then
+# `central_variance_fraction`. Tubes below `min_probability` are grouped in
+# one "others" entry.
 tubing:
-  central_variance_fraction: 0.5
+  central_radius: 2.0
   central_std: null
-  central_radius: null
+  central_variance_fraction: 0.5
+  min_probability: 0.05
 
 # Same forecast stored twice: IFS-ENS member 0 is the IFS control run, i.e.
 # the IFS deterministic forecast at 0.25°. Dropped when `ifs` is used.
