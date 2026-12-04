@@ -18,6 +18,6 @@ jobs:
           python-version: "3.12"
       # opentelemetry-api 1.46.0 casse fastapi 0.165.1 (get_logger) : borne
       # à retirer quand une version de fastapi compatible sera publiée.
-      - run: pip install ruff pytest httpx numpy zarr eccodes fastapi "opentelemetry-api<1.46"
+      - run: pip install ruff pytest httpx numpy zarr eccodes fastapi pyyaml "opentelemetry-api<1.46"
       - run: ruff check .                  # vérifie le style et les erreurs courantes
       - run: pytest                        # lance les tests

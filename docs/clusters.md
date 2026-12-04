@@ -1,0 +1,344 @@
+# Clusters multi-modèles (conception, tranche 1)
+
+Objectif : pour un point, regrouper les membres de tous les modèles
+(déterministes et ensembles) en quelques scénarios, avec leur probabilité,
+et désigner le **scénario le plus probable** affiché sur le météogramme.
+
+Code : `src/clusters/` (`align.py`, `tubing.py`, `engine.py`, `config.py`,
+`bench.py`), paramètres dans `config/weights.yml`, tests dans
+`tests/test_clusters.py`. Pas encore de route d'API ni de cache Redis :
+cette tranche sert à choisir les paramètres et à mesurer le coût.
+
+## Décisions déjà prises (rappel)
+
+- Calcul **à la volée par point**, pas de « run » de clusters précalculé sur
+  la grille. Cache Redis prévu (clé : cellule, runs, variables, empreinte
+  de `weights.yml`) ; voir « Mesures » : il n'est peut-être pas nécessaire tout
+  de suite.
+- Clustering **multivarié**, un seul vecteur par membre, **vecteur fixe** :
+  seulement des variables présentes chez tous les modèles. Une variable
+  absente d'un modèle est hors distance, sans imputation, et calculée après
+  coup par cluster sur les modèles qui la fournissent (« fournie par N
+  modèles sur M »).
+- Modèles : AROME, ARPEGE, IFS (déterministes), AROME-PE, PEARP, IFS-ENS
+  (ensembles). ICON plus tard.
+- Poids par **famille** (un déterministe et son ensemble) dans
+  `config/weights.yml` ; dans le tubing, un déterministe pèse comme un
+  membre de son ensemble (décision de Lionel, 2026-12-04), décroissance en
+  fin de portée.
+- Poids plus fort pour les déterministes dans les **moyennes** de cluster
+  seulement : paramètre `deterministic_boost` (3,0 proposé).
+
+## Algorithme
+
+1. **Lecture** : dernier run de chaque modèle au point, tous les membres
+   (`point.reader.read_raw(member=None)`), seulement les variables utiles.
+2. **Altitude** : t2m de chaque modèle ramenée à une même altitude cible
+   (paramètre, sinon MNT, sinon orographie du modèle le plus fin présent)
+   avec −6,5 K/km. Sans cela, en montagne, l'écart d'orographie entre IFS-ENS
+   à 0,25° et AROME-PE à 0,025° (plusieurs centaines de mètres) séparerait les
+   modèles et non les scénarios.
+3. **Alignement temporel** sur une grille commune (ci-dessous).
+4. **Vecteur** de chaque membre : variables de distance × échéances,
+   normalisées.
+5. **Tubing d'Atger** pondéré.
+6. **Résumé** : par cluster, moyennes pondérées de toutes les grandeurs
+   affichées, probabilité, composition par modèle.
+
+### Alignement temporel
+
+Grille commune : heures multiples de `step_hours` (3 h) en UTC, sur une
+fenêtre `[début, fin]`.
+
+| Type | Règle |
+|------|-------|
+| Instantané (t2m, u10, v10, lcc, tcc) | valeur à l'heure exacte de la grille ; absente si le modèle n'a pas cette échéance (pas d'interpolation temporelle) |
+| Précipitations | cumul sur les 3 h qui finissent à l'heure de grille, calculé par différence du cumul depuis le début du run ; une valeur qui suit un NaN couvre les deux pas (convention de `per_step`), ce qui gère PEARP et ARPEGE après +48 h |
+| Rafales (hors distance) | maximum des valeurs stockées dans la fenêtre de 3 h |
+
+Pourquoi 3 h : c'est le pas le plus fin commun à tous (IFS et IFS-ENS sont
+tri-horaires jusqu'à +144 h, PEARP et ARPEGE après +48 h). Au-delà de
++144 h, IFS passe à 6 h : il faudra une grille de 6 h pour J+6 et J+7.
+
+**Fenêtre.** Début par défaut : le run le plus récent + 3 h ; fin : début +
+`window_hours` (48 h). Un modèle dont le run ne couvre pas toute la fenêtre
+est exclu de cette fenêtre (signalé dans `excluded_models`), un modèle dont
+le run commence après le début aussi. Conséquence : AROME (+51 h) et AROME-PE
+(+45/+51 h) ne participent qu'aux fenêtres courtes. **Choix ouvert** : une
+fenêtre par tranche d'échéance (par exemple 0–36 h avec les six modèles,
+36–96 h sans AROME, 96–144 h IFS seuls), et un clustering séparé par
+fenêtre. Les scénarios d'une fenêtre à l'autre ne se suivent pas (le
+cluster 1 de J+1 n'est pas celui de J+3) ; c'est inhérent au tubing par
+fenêtre.
+
+### Service horaire sur J et J+1
+
+Décision de Lionel (2026-12-04) : **un seul tubing à 3 h avec tous les
+modèles**, puis des séries **horaires** par cluster sur la courte échéance.
+Les segments horaires avec exclusion puis rattachement des modèles (essai
+du 2026-12-03) sont abandonnés.
+
+- **Limite** : de t0 (instant de la requête, arrondi à l'heure suivante)
+  jusqu'à minuit à la fin de J + `until_day` (1 par défaut : aujourd'hui et
+  demain), puis 3 h à partir de J+2. L'API travaille en **UTC** : par
+  défaut, J et minuit sont ceux d'UTC (`hourly.timezone: UTC`).
+  `cluster_point(..., tz="Europe/Paris")` prend le fuseau de l'appelant
+  (futur paramètre `tz=` de la route) pour que « demain minuit » soit le
+  minuit local ; les heures renvoyées restent en UTC et le site les
+  convertit. `until_day: 0` = aujourd'hui seulement, `null` = pas de série
+  horaire.
+- **Membres** : les clusters (appartenance, probabilités) viennent du
+  tubing à 3 h ; la série horaire d'un cluster est la moyenne pondérée de
+  ses membres à chaque heure.
+- **Modèles sans pas horaire** (IFS, IFS-ENS ; pluie d'ARPEGE et PEARP après
+  +48 h de leur run) : valeurs **lissées** depuis leur pas de 3 h —
+  interpolation linéaire pour les grandeurs instantanées, cumul de 3 h
+  réparti également sur ses trois heures pour la pluie (le total est
+  conservé), rafale max de la période de 3 h répétée sur chacune de ses
+  heures. Une valeur lissée pèse `interpolated_weight` (0,5) fois une valeur
+  horaire native dans la moyenne. Chaque série horaire indique les modèles
+  lissés (`smoothed`) et la part du poids qu'ils portent (`smoothed_share`).
+- **Fenêtre** : par défaut, la fenêtre du tubing couvre au moins les heures
+  servies.
+- **Pas de transition** : quand la limite tombe hors de la grille de 3 h
+  (minuit de Paris = 23 h UTC l'hiver), la première valeur à 3 h après la
+  dernière heure (00 h UTC, pluie de 21 h à 00 h) recouvre en partie les
+  dernières heures. Règle simple : le client affiche les heures jusqu'à
+  `hourly.times[-1]`, puis les valeurs à 3 h dont l'heure est postérieure ;
+  le cumul de pluie de ce premier pas « bâtard » couvre 3 h et non 1 h.
+  Accepté par Lionel.
+
+Limites : la distance du tubing est à 3 h, donc deux scénarios qui ne
+diffèrent que par le calage horaire d'un front ne sont pas séparés ; et,
+tant qu'ICON n'est pas là, la série horaire d'un cluster dominé par
+IFS-ENS est surtout du lissage (le `smoothed_share` le montre). Coût mesuré
+(synthétique, six modèles) : ~50 ms pour l'alignement horaire, contre
+~2 ms avant ; à vectoriser si les mesures réelles le confirment.
+
+### Distance et normalisation
+
+Vecteur fixe proposé : **t2m, pluie sur 3 h, u10, v10, lcc**. `lcc` est
+stockée par les six modèles (vérifié dans les profils d'ingestion), elle
+peut donc rester dans la distance. `tcc` manque à AROME, AROME-PE, ARPEGE et
+PEARP (absente des fichiers réels d'ARPEGE) : hors distance. **Écart avec CLAUDE.md** : il dit « tcc et lcc, toutes
+deux avec leur poids plein » ; la décision du 2026-12-03 (vecteur fixe)
+écarte tcc. CLAUDE.md est mis à jour en ce sens dans cette tranche.
+
+Normalisation par **échelles fixes** (dans `weights.yml`) : une différence
+de 2 °C, de 1 unité de √(mm/3 h), de 3 m/s par composante de vent ou de
+30 % de nébulosité basse compte pour 1. Distance = moyenne quadratique
+pondérée sur toutes les entrées (variable × échéance) valides pour tous
+les membres. Avantages : unités comparables, distance indépendante de la
+longueur de la fenêtre, seuils absolus interprétables. L'alternative,
+normaliser par l'écart-type de l'ensemble du jour, gonfle le bruit quand
+la dispersion est quasi nulle (pluie nulle partout).
+
+Poids des variables dans la distance : t2m 1, pluie 1, lcc 1, vent 0,5 par
+composante (le vent pèse donc comme une variable). **Choix ouvert.**
+
+**Pluie** : cumul 3 h transformé par racine carrée (`precip_transform` :
+`sqrt`, `log1p` ou `none`), pour qu'une averse de 20 mm n'écrase pas tout
+le reste. Une entrée (variable, échéance) où un membre a un NaN est retirée
+pour tous (ex. lcc d'AROME-PE absente à +0 h).
+
+### Pondération
+
+- **Familles** : AROME + AROME-PE, ARPEGE + PEARP, IFS + IFS-ENS, chacune de
+  poids 1 (`families`). Un modèle hors famille (ICON plus tard, tant qu'il
+  n'est pas déclaré) forme sa propre famille de poids 1.
+- Membre : `poids_famille × facteur_portée / membres de la famille dans la
+  fenêtre`. Le déterministe compte comme un membre de plus de son ensemble.
+- Facteur de portée : 1 tant que la fin de fenêtre est sous 75 % de la
+  dernière échéance du modèle, puis baisse linéaire jusqu'à 0,5 à la
+  dernière échéance (`range_decay`).
+- **Doublon IFS** : le membre 0 d'IFS-ENS est le contrôle IFS, c'est-à-dire
+  la même prévision qu'IFS déterministe (à 0,25° au lieu de 0,1°). Il est
+  retiré quand IFS est utilisé (`duplicates`).
+- `deterministic_boost` (3,0) multiplie le poids des déterministes **dans les
+  moyennes de cluster seulement** (séries 3 h et horaires) ; l'appartenance
+  et les probabilités n'en dépendent pas.
+
+Poids effectifs dans le tubing, six modèles présents, sans décroissance
+(testé : `test_family_weights_effective_values`) :
+
+| Famille | Membres | Poids d'un membre | Poids de la famille |
+|---------|---------|-------------------|---------------------|
+| AROME | AROME + 25 AROME-PE = 26 | 1/26 ≈ 0,0385 | 1 |
+| ARPEGE | ARPEGE + 35 PEARP = 36 | 1/36 ≈ 0,0278 | 1 |
+| IFS | IFS + 50 IFS-ENS (contrôle retiré) = 51 | 1/51 ≈ 0,0196 | 1 |
+
+Si une partie d'une famille sort de la fenêtre (AROME-PE au-delà de +45/51 h),
+le poids de la famille se répartit sur les membres restants. Si toute une
+famille sort, les autres ne sont pas renormalisées (les probabilités sont
+des parts du poids présent).
+
+Dans une moyenne de cluster, avec le boost de 3, AROME compte comme trois
+membres d'AROME-PE. **Valeur proposée, à ajuster** : à 3, un déterministe
+seul dans un cluster de 10 membres de son ensemble y pèse 23 %.
+
+### Tubing d'Atger
+
+Référence : F. Atger, « Tubing: an alternative to clustering for EPS
+classification », ECMWF Newsletter 79, 1998, p. 7–13.
+
+- Centre : moyenne pondérée de tous les membres.
+- **Cluster central** : les membres les plus proches de la moyenne, ajoutés
+  tant que la variance du cluster reste sous 50 % de la variance totale
+  (variante « dépendante de la dispersion » d'Atger). Variantes codées :
+  écart-type maximal absolu (`central_std`, variante « saisonnière »
+  qu'Atger juge plus adaptée à l'exploitation) et rayon absolu
+  (`central_radius`).
+- **Tubes** : le membre non classé le plus éloigné de la moyenne devient un
+  extrême ; le tube regroupe les membres non centraux dans le cylindre de
+  rayon R (celui du cluster central) dont l'axe va de la moyenne vers
+  l'extrême. On recommence jusqu'à ce que tout soit classé. Un membre déjà
+  dans un tube ne peut plus être extrême mais peut entrer dans un autre
+  tube (règle d'Atger) : les tubes se recouvrent.
+- **Probabilités** : somme des poids des membres ; un membre présent dans k
+  tubes compte pour 1/k dans chacun, pour que le total fasse 1.
+- **Représentation** : Atger représente un tube par son extrême ; ici, pour
+  le météogramme, chaque cluster a sa **moyenne pondérée** et l'extrême est
+  indiqué. Le scénario le plus probable est le cluster de plus forte
+  probabilité (en pratique le central).
+
+**Limite constatée (tests)** : les critères de variance (fraction ou
+écart-type) laissent entrer dans le cluster central quelques membres d'un
+second mode, car en rajouter un seul change peu la variance. Avec un
+ensemble bimodal 75/25 à poids égaux, 3 membres sur 10 du mode minoritaire
+entrent dans le cluster central. Avec les poids par famille, dans le test
+bimodal à trois modèles (70 % à 5 °C, 30 % à 12 °C), le critère de 50 % de
+variance laisse 9 membres « chauds » dans le cluster central, dont la
+moyenne passe à 5,8 °C au lieu de 5,0 °C ; l'écart-type absolu de 0,25 en
+laisse 1 (5,1 °C) ; le rayon de 1 aucun. Le critère de
+rayon absolu n'a pas ce défaut. **Choix ouvert, à trancher sur données
+réelles** avec `python -m clusters.bench --criterion ...`.
+
+Autre risque : sur données sans structure (bruit), les tubes de rayon R
+fragmentent un mode en plusieurs tubes et le nombre de clusters explose
+(10 à 70 sur données synthétiques). Il faudra sans doute fusionner ou
+regrouper en « autres » les tubes de probabilité < 5 % pour l'affichage.
+
+### Variables hors distance
+
+`tcc`, rafales : moyenne pondérée sur les membres du cluster qui les ont.
+Si tous les modèles du cluster ne les fournissent pas, la série porte
+`provided_by: "fournie par N modèles sur M"` et la liste des modèles.
+
+## Format de sortie et sourcing
+
+Le moteur (`cluster_point`) renvoie un dictionnaire prêt pour le JSON. La
+route d'API (`/v1/clusters/point`, cache, `tz=`) est pour la tranche
+suivante ; schéma proposé, colonnaire comme les autres routes (les listes
+sont alignées sur `times` ou `hourly.times`, toutes les heures en UTC) :
+
+```json
+{
+  "times": ["2026-12-03T03:00:00Z", "2026-12-03T06:00:00Z"],
+  "hourly": {"times": ["2026-12-03T01:00:00Z", "..."], "until_day": 1,
+             "timezone": "UTC", "interpolated_weight": 0.5},
+  "models": [{"model": "arome-pe", "family": "arome", "members": 25,
+              "member_weight": 0.03846, "range_factor": 1.0, "...": "..."}],
+  "excluded_models": [{"model": "arome", "reason": "window outside the run's range"}],
+  "clusters": [{
+    "kind": "central", "probability": 0.62, "size": 61,
+    "by_model": {"arome-pe": 18, "ifs-ens": 35},
+    "members": {"arome-pe": [0, 2, 5], "ifs-ens": [1, 4, 7]},
+    "sourcing": {"arome-pe": [18, 18], "ifs-ens": [35, 35]},
+    "series": {"temperature": {"units": "degC", "values": [5.1, 4.8]}},
+    "hourly": {
+      "sourcing": {"native": {"arome-pe": [18, 18, 18]},
+                   "smoothed": {"ifs-ens": [35, 35, 0]}},
+      "series": {"temperature": {"units": "degC", "values": [5.0, 4.9, 4.8],
+                                 "smoothed": ["ifs-ens"], "smoothed_share": 0.41}}
+    }
+  }],
+  "most_likely": 0
+}
+```
+
+**Sourcing** (demande de Lionel, 2026-12-04) : pour chaque cluster,
+- `members` : numéros des membres retenus, par modèle (l'appartenance vient
+  du tubing et vaut pour toute la fenêtre) ;
+- `sourcing` : à chaque échéance de 3 h, nombre de membres de chaque modèle
+  qui ont une valeur (température) et entrent donc dans la moyenne ;
+- `hourly.sourcing` : à chaque heure, membres à valeur horaire native et
+  membres lissés depuis le pas de 3 h, par modèle ;
+- au niveau de la réponse, `models` (poids de chaque modèle) et
+  `excluded_models` (modèles écartés de la fenêtre et pourquoi).
+Une variable absente d'un modèle à toutes les échéances est signalée dans sa
+série (`provided_by`, `models`). Les comptes sont donnés pour la température :
+un trou ponctuel d'une autre variable (lcc absente à +0 h chez AROME-PE) n'y
+apparaît pas. Taille mesurée : ~6 Ko par cluster en JSON (test à trois modèles, 48 h), numéros de
+membres compris ; `members` pourra passer sur demande si la réponse grossit.
+
+## Risque principal à vérifier sur données réelles
+
+Les modèles ont des biais systématiques (température d'AROME vs IFS en
+vallée, pluie de PEARP vs IFS-ENS…). La distance peut séparer les
+**modèles** plutôt que les **scénarios** : on obtiendrait un cluster
+« IFS-ENS » et un cluster « PEARP ». Le banc de mesure compte les clusters
+qui ne contiennent qu'un seul modèle (`single-model clusters`). Si ce
+nombre est élevé sur données réelles, il faudra corriger le biais moyen de
+chaque modèle avant la distance (retirer la moyenne de chaque ensemble, ou
+un biais appris), ce qui serait une nouvelle décision.
+
+## Clé de cache
+
+`clusters.engine.cache_key` : point arrondi à 0,01° (la maille AROME, ~1 km),
+altitude cible arrondie à 10 m, identifiant du run de chaque modèle,
+empreinte de la configuration (`ClusterConfig.fingerprint`, calculée sur
+les paramètres, pas sur les commentaires du fichier) et fenêtre.
+
+## Mesures
+
+Banc : `python -m clusters.bench` (depuis `src`, avec `DATA_DIR`). Il lit
+Annecy puis des points tirés au hasard sur la France, mesure la lecture
+de chaque modèle (première lecture, puis lectures répétées) et le calcul,
+et compare les critères du cluster central.
+
+```bash
+cd src
+python -m clusters.bench --models ifs-ens,pearp --points 30 --window 0:48 --window 48:96 \
+    --criterion fraction=0.5 --criterion std=0.5 --criterion radius=1
+python -m clusters.bench --models arome,arpege,ifs,arome-pe,pearp,ifs-ens --window 0:36
+```
+
+Mesures **dans le conteneur de développement, sur des Zarr synthétiques**
+de même forme, mêmes chunks et même compression que les vrais (les vraies
+données sont sur le serveur), fichiers en cache disque :
+
+| Étape | Médiane | p95 |
+|-------|---------|-----|
+| Lecture IFS-ENS (51 × 49 échéances) | 35 ms | 48 ms |
+| Lecture PEARP (35 × 67 échéances) | 36 ms | 48 ms |
+| Lecture des six modèles | 168 ms | 206 ms |
+| Alignement + tubing + résumé | 7 ms | 10 ms |
+
+- La **lecture Zarr domine** ; le tubing coûte ~1 ms. Le cache Redis
+  n'économiserait que la lecture, ~0,2 s par point, pour un site de moins
+  de 100 visiteurs par jour qui a déjà l'ETag et le cache HTTP. Je propose
+  de reporter Redis tant que les mesures réelles restent sous ~0,5 s.
+- La moitié du temps de lecture initial était la liste des tableaux du
+  Zarr (une lecture de métadonnées par tableau), refaite à chaque requête.
+  Elle est maintenant mise en cache par run dans `clusters.engine`
+  (240 → 168 ms pour six modèles). Reste à faire dans `point.reader` :
+  garder aussi les coordonnées et les poignées de tableaux par run (~8 ms
+  par modèle) et lire les variables en parallèle avec l'API asynchrone de
+  zarr. Lire les modèles dans des threads n'apporte rien (mesuré : zarr
+  sérialise ses entrées-sorties sur une seule boucle).
+- Ces chiffres ne remplacent pas une mesure sur le serveur, disque froid
+  compris (`sync; echo 3 > /proc/sys/vm/drop_caches` en root avant le banc
+  pour une vraie première lecture).
+
+## Choix ouverts (résumé)
+
+1. Critère du cluster central : fraction de variance (Atger), écart-type
+   absolu, ou rayon absolu (mon avis : rayon, à confirmer sur données).
+2. Nombre de clusters affichés : seuil de probabilité minimal, fusion des
+   petits tubes en « autres ».
+3. Fenêtres : longueur, découpage par échéance, grille 6 h au-delà de 144 h.
+   Poids des valeurs lissées dans les séries horaires (`interpolated_weight`).
+4. Échelles et poids des variables de distance ; transformation de la pluie.
+5. Poids des déterministes et `deterministic_boost`.
+6. Correction des biais de modèle si les clusters séparent les modèles.
+7. Cache Redis maintenant ou plus tard.
