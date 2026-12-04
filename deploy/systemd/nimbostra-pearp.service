@@ -21,8 +21,11 @@ ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.mf_paquets_convert convert -
 TimeoutStartSec=90min
 Nice=10
 IOSchedulingClass=idle
-# 16 GRIB parameters x 35 members x 67 lead times, cropped to France (~3 GB in float32).
-MemoryMax=6G
+# Fields are spooled to disk (~3 GB next to the store) and written variable by
+# variable: 757 MB peak RSS on the real 2026-12-03 00z run. systemd's "Mem peak"
+# also counts the page cache (GRIB files read, spool, Zarr): 13 GB under a 20G
+# limit for that same run, reclaimed on demand under this limit.
+MemoryMax=3G
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

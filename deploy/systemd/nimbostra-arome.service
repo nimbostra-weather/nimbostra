@@ -18,7 +18,7 @@ ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.mf_paquets_convert convert -
 TimeoutStartSec=45min
 Nice=10
 IOSchedulingClass=idle
-# The conversion holds one run in memory (~6 GB).
+# The conversion holds one variable at a time in memory (~0.4 GB, a few copies at peak).
 MemoryMax=12G
 NoNewPrivileges=yes
 PrivateTmp=yes
