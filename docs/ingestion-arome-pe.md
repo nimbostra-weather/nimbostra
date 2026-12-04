@@ -139,7 +139,9 @@ les champs passaient sans problème. D'où :
   pendant 5 minutes, ou jusqu'à 6 h si l'appel échoue ; et `time_axes.json`,
   qui garde les échéances par heure de run (03, 09, 15, 21 UTC), demandées
   une seule fois ;
-- sur un 429, des attentes croissantes de 10, 20, 40, 80 puis 120 s ;
+- sur un 429, une attente jusqu'au début de la minute suivante (les quotas
+  sont comptés par minute pleine ; un GetCapabilities en début de minute
+  passe bien plus souvent, constat du 2026-12-02), 5 fois au plus ;
 - en cas d'échec, les échéances par défaut, et un message clair avec le
   code de sortie 1 au lieu d'une trace Python.
 

@@ -193,6 +193,7 @@ def make_client(handler) -> WcsClient:
         retry=RetryPolicy(max_attempts=3, base_delay=0.1),
         sleep=clock.sleep,
         rng=random.Random(0),
+        wall=clock.clock,
     )
 
 
@@ -583,13 +584,16 @@ class ThrottledMetadata(FakeWcs):
         return super().__call__(request)
 
 
-def test_metadata_429_backs_off_progressively_then_fails_cleanly():
-    client = make_client(ThrottledMetadata())
+def test_metadata_429_waits_for_each_next_minute_then_fails_cleanly():
+    wcs = ThrottledMetadata()
+    client = make_client(wcs)
     clock = client.limiter._clock.__self__
+    clock.now = 20.0  # second 20 of a minute
     with pytest.raises(arome_pe.WcsError, match="still throttled"):
         discover(client)
-    # 10 + 20 + 40 + 80 + 120 s of waiting, not 8 x 5 s.
-    assert clock.now >= 270
+    # One wait per 429 until just after the next full minute: 00:20 -> 05:00.5.
+    assert clock.now == pytest.approx(300.5, abs=0.5)
+    assert wcs.count("GetCapabilities") == arome_pe.METADATA_429_TRIES + 1
 
 
 def test_capabilities_cache_and_stale_fallback(tmp_path):
