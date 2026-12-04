@@ -18,6 +18,7 @@ DEFAULT_FAMILIES: dict[str, tuple[float, tuple[str, ...]]] = {
     "ifs": (1.0, ("ifs", "ifs-ens")),
 }
 TRANSFORMS = ("sqrt", "log1p", "none")
+CENTERINGS = ("none", "family")
 
 
 @dataclass(frozen=True)
@@ -46,13 +47,18 @@ class ClusterConfig:
     # Zone of "midnight" for the hourly limit; the API may pass the caller's zone.
     timezone: str = "UTC"
     precip_transform: str = "sqrt"
+    # "family": distance on anomalies from each family's mean (removes a model
+    # family's systematic offset); "none": raw values.
+    centering: str = "none"
+    # 3 h steps where every member has less than this (mm) leave the distance.
+    dry_threshold: float = 0.1
     variables: dict[str, DistanceVariable] = field(
         default_factory=lambda: {
             "t2m": DistanceVariable(1.0, 2.0),
-            "precip3h": DistanceVariable(1.0, 1.0),
+            "precip3h": DistanceVariable(3.0, 1.0),
             "u10": DistanceVariable(0.5, 3.0),
             "v10": DistanceVariable(0.5, 3.0),
-            "lcc": DistanceVariable(1.0, 30.0),
+            "lcc": DistanceVariable(2.0, 30.0),
         }
     )
     central_variance_fraction: float = 0.5
@@ -63,6 +69,8 @@ class ClusterConfig:
     fingerprint: str = ""
 
     def __post_init__(self) -> None:
+        if self.centering not in CENTERINGS:
+            raise ValueError(f"centering must be one of {CENTERINGS}")
         if self.precip_transform not in TRANSFORMS:
             raise ValueError(f"precip_transform must be one of {TRANSFORMS}")
         if not 0 < self.central_variance_fraction <= 1:
@@ -98,6 +106,23 @@ class ClusterConfig:
         if self.central_std is not None:
             return f"std={self.central_std:g}"
         return f"fraction={self.central_variance_fraction:g}"
+
+    def with_weights(self, text: str) -> ClusterConfig:
+        """Copy with distance weights changed, e.g. ``precip3h=1,lcc=1``."""
+        from dataclasses import replace
+
+        variables = dict(self.variables)
+        for item in filter(None, text.split(",")):
+            name, _, value = item.partition("=")
+            if name not in variables:
+                raise ValueError(f"unknown distance variable {name!r}")
+            variables[name] = DistanceVariable(float(value), variables[name].scale)
+        return replace(self, variables=variables, fingerprint="")
+
+    def with_centering(self, centering: str) -> ClusterConfig:
+        from dataclasses import replace
+
+        return replace(self, centering=centering, fingerprint="")
 
     def with_criterion(self, text: str) -> ClusterConfig:
         """Copy using ``fraction=0.5``, ``std=0.5`` or ``radius=1``."""
@@ -146,6 +171,8 @@ def _fingerprint(cfg: ClusterConfig) -> str:
             cfg.timezone,
         ],
         "transform": cfg.precip_transform,
+        "centering": cfg.centering,
+        "dry": cfg.dry_threshold,
         "variables": {k: [v.weight, v.scale] for k, v in sorted(cfg.variables.items())},
         "tubing": [cfg.central_variance_fraction, cfg.central_std, cfg.central_radius],
         "duplicates": {k: list(v) for k, v in sorted(cfg.duplicates.items())},
@@ -177,6 +204,8 @@ def from_dict(data: dict) -> ClusterConfig:
         "interpolated_weight": float(hourly.get("interpolated_weight", 0.5)),
         "timezone": str(hourly.get("timezone", "UTC")),
         "precip_transform": str(distance.get("precip_transform", "sqrt")),
+        "centering": str(distance.get("centering", "none")),
+        "dry_threshold": float(distance.get("dry_threshold", 0.1)),
         "central_variance_fraction": float(tubing.get("central_variance_fraction", 0.5)),
         "central_std": _opt_float(tubing.get("central_std")),
         "central_radius": _opt_float(tubing.get("central_radius")),

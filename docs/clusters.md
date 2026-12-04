@@ -126,20 +126,39 @@ deux avec leur poids plein » ; la décision du 2026-12-03 (vecteur fixe)
 
 Normalisation par **échelles fixes** (dans `weights.yml`) : une différence
 de 2 °C, de 1 unité de √(mm/3 h), de 3 m/s par composante de vent ou de
-30 % de nébulosité basse compte pour 1. Distance = moyenne quadratique
-pondérée sur toutes les entrées (variable × échéance) valides pour tous
-les membres. Avantages : unités comparables, distance indépendante de la
-longueur de la fenêtre, seuils absolus interprétables. L'alternative,
+30 % de nébulosité basse compte pour 1. Carré de la distance = **somme sur
+les variables** de poids × moyenne sur les échéances valides de
+(écart / échelle)². Une distance de 1 = un écart d'une échelle sur une
+variable de poids 1, tout au long de la fenêtre (2 °C de t2m, par exemple).
+Avantages : unités comparables, distance indépendante de la longueur de la
+fenêtre, seuils absolus interprétables, et augmenter le poids d'une
+variable ajoute à la distance **sans diluer les autres**. (Jusqu'au
+2026-12-04, les variables étaient moyennées entre elles : les distances et
+rayons de cette version étaient environ deux fois plus petits.) L'alternative,
 normaliser par l'écart-type de l'ensemble du jour, gonfle le bruit quand
 la dispersion est quasi nulle (pluie nulle partout).
 
-Poids des variables dans la distance : t2m 1, pluie 1, lcc 1, vent 0,5 par
-composante (le vent pèse donc comme une variable). **Choix ouvert.**
+Poids des variables dans la distance : **pluie 3** (décision de Lionel,
+2026-12-04 : la pluie est primordiale), **lcc 2** (idem), t2m 1, vent 0,5
+par composante (le vent pèse donc comme une variable). Total des poids : 7,
+dont 5 pour pluie et nébulosité basse. Avec la racine carrée et
+l'échelle 1, le poids 3 revient à une échelle de 1/√3 ≈ 0,58 √mm : 0,3 mm
+contre 0 mm sur 3 h pèse déjà autant que 2 °C d'écart permanent.
 
-**Pluie** : cumul 3 h transformé par racine carrée (`precip_transform` :
+**Précipitations totales** (`precip3h`) : toutes phases en équivalent eau
+(pluie + neige + graupel), jamais la pluie seule. Selon le modèle :
+AROME = tirf + tsnowp + tgrp (pas de total dans les paquets) ; ARPEGE, IFS
+et IFS-ENS = tp ; AROME-PE = TOTAL_PRECIPITATION ; PEARP = (crr + lsrr) +
+(csfwe + lsfwe), sans graupel (aucun champ graupel dans les fichiers PEARP,
+ni dans ARPEGE, IFS et AROME-PE en dehors de leur total). Testé modèle par
+modèle. Cumul 3 h transformé par racine carrée (`precip_transform` :
 `sqrt`, `log1p` ou `none`), pour qu'une averse de 20 mm n'écrase pas tout
 le reste. Une entrée (variable, échéance) où un membre a un NaN est retirée
-pour tous (ex. lcc d'AROME-PE absente à +0 h).
+pour tous (ex. lcc d'AROME-PE absente à +0 h). Une échéance **sèche pour
+tous les membres** (moins de `dry_threshold` = 0,1 mm) est aussi retirée
+pour la pluie ; si toute la fenêtre est sèche, la pluie sort de la distance
+(`dropped: dry for every member`) et le poids 3 ne change rien : par temps
+sec (Annecy le 4/12), seuls t2m, vent et lcc décident.
 
 ### Pondération
 
@@ -270,6 +289,75 @@ série (`provided_by`, `models`). Les comptes sont donnés pour la température 
 un trou ponctuel d'une autre variable (lcc absente à +0 h chez AROME-PE) n'y
 apparaît pas. Taille mesurée : ~6 Ko par cluster en JSON (test à trois modèles, 48 h), numéros de
 membres compris ; `members` pourra passer sur demande si la réponse grossit.
+
+## Premières mesures réelles (2026-12-04)
+
+Banc lancé par Lionel sur le serveur, IFS-ENS + PEARP (runs 12z du
+04/12), critère `fraction=0.5` seul.
+
+- **Temps** : lecture des deux modèles 23 ms à froid, 36 ms à chaud ;
+  alignement (séries horaires comprises) 39 ms ; tubing 0,4 ms. Total
+  sous 0,1 s : **pas de Redis pour l'instant**.
+- **Constat** : 148 clusters sur 204 ne contiennent qu'un modèle. À Annecy
+  (fenêtre 0–48 h, temps sec), un tube PEARP pur (p = 0,46, 5,9 → 4,9 °C) et
+  un tube IFS-ENS pur (p = 0,40, 7,3 → 6,5 °C), cluster central à 0,04 : les
+  clusters séparent **les modèles**, pas des scénarios.
+
+**Diagnostic :**
+
+1. **Critère relatif.** Dispersion totale 0,38 en unités normalisées de
+   l'époque (temps calme, pluie nulle), rayon central 0,29. Le critère
+   `fraction=0.5` cale le rayon sur la dispersion du jour : quand tous les
+   membres sont proches, le moindre écart systématique dépasse le rayon. Un
+   écart de 1,4 °C de t2m seule valait 1,4 / 2 × √(1/4) = 0,35 > 0,29. Avec
+   la distance actuelle (somme des variables), le même écart vaut 0,7 ; un
+   rayon absolu de 2 (≈ 4 °C sur la seule t2m) réunirait les deux
+   ensembles.
+2. **Biais de modèle, cause probable : la correction d'altitude.** Même run
+   (12z), donc pas de décalage de run. À Annecy (MNT 450 m), l'orographie
+   lissée d'IFS-ENS à 0,25° est bien plus haute que celle de PEARP à 0,1° ;
+   la correction à −6,5 K/km réchauffe donc plus IFS-ENS. Par inversion
+   (décembre, vallée), l'air réel ne se réchauffe pas en descendant : la
+   correction standard surestime la température de la vallée, d'autant plus
+   que l'orographie du modèle est haute. À vérifier avec `--bias`, qui
+   donne pour chaque modèle l'orographie, t2m corrigée et brute, la
+   dispersion interne, la pluie, le vent et la nébulosité basse, et sur
+   l'ensemble des points la corrélation entre écart de t2m et écart
+   d'orographie. Si l'écart brut est faible et l'écart corrigé fort, c'est
+   la correction.
+3. Autres sources possibles, visibles dans `--bias` : nébulosité basse
+   (stratus d'inversion traités différemment par Météo-France et l'ECMWF),
+   vent faible.
+
+**Options dans le banc :**
+
+- `--criterion radius=R` (absolu), `std=S`, `fraction=F` ;
+- `--centering family` (nouveau, `distance.centering` dans `weights.yml`) :
+  distance calculée sur les **anomalies** par rapport à la moyenne de chaque
+  famille. Le décalage d'ensemble d'une famille disparaît, seuls ses
+  scénarios internes comptent ; les moyennes de cluster restent en valeurs
+  brutes. Prix : un désaccord réel entre familles (IFS voit un front, PEARP
+  non) disparaît aussi de la distance. À réserver au cas où le biais
+  domine.
+- `--bias` : tableau des moyennes par modèle (voir ci-dessus).
+- Résumé par configuration : clusters mono-modèle et probabilité portée
+  par les clusters qui mélangent au moins deux familles.
+
+Commande de comparaison :
+
+```bash
+cd src
+python -m clusters.bench --models ifs-ens,pearp --points 30 --repeat 0 --bias \
+    --window 0:48 --window 48:96 \
+    --criterion fraction=0.5 --criterion radius=2 --criterion radius=3 \
+    --weights precip3h=1,lcc=1 --weights precip3h=3,lcc=2 \
+    --centering none --centering family
+```
+
+**Avis provisoire** : le critère relatif est en cause dans tous les cas ;
+passer au rayon absolu est probablement nécessaire. Le centrage par famille
+et la correction d'altitude (gradient moins fort, ou limité, par
+inversion) restent à départager avec `--bias` sur données réelles.
 
 ## Risque principal à vérifier sur données réelles
 

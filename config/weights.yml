@@ -47,12 +47,15 @@ hourly:
 # difference (after the precipitation transform for precip3h).
 distance:
   precip_transform: sqrt   # sqrt | log1p | none, applied to the 3 h amounts in mm
+  # 3 h steps dry for every member (below this, mm) leave the distance, so a
+  # dry window is not diluted by zeros.
+  dry_threshold: 0.1
   variables:
     t2m: {weight: 1.0, scale: 2.0}       # degC, altitude-corrected
-    precip3h: {weight: 1.0, scale: 1.0}  # sqrt(mm / 3 h)
+    precip3h: {weight: 3.0, scale: 1.0}  # sqrt(mm / 3 h); weight 3: rain first (Lionel)
     u10: {weight: 0.5, scale: 3.0}       # m s-1
     v10: {weight: 0.5, scale: 3.0}       # m s-1
-    lcc: {weight: 1.0, scale: 30.0}      # %
+    lcc: {weight: 2.0, scale: 30.0}      # %; weight 2 (Lionel)
 
 # Atger tubing. Central cluster: members nearest to the ensemble mean, added
 # while the cluster variance stays below `central_variance_fraction` of the

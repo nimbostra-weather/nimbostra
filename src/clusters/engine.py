@@ -373,7 +373,14 @@ class Features:
 
 
 def features(a: Aligned, config: ClusterConfig) -> Features:
-    """Normalised member vectors: (value / scale) * sqrt(weight), weighted RMS over entries.
+    """Normalised member vectors, such that the squared distance between two members is
+
+        sum over variables of  weight * mean over valid steps of (difference / scale)^2
+
+    Each variable is averaged over its own steps (the window length does not
+    matter), and the variables are summed, not averaged: raising the weight of
+    one (rain: 3) adds to the distance without diluting the others. A distance
+    of 1 is one ``scale`` of difference on one variable of weight 1, all along.
 
     A distance variable missing from one model is dropped (the vector must be
     the same for every member, no imputation). A (variable, time) entry where a
@@ -381,7 +388,6 @@ def features(a: Aligned, config: ClusterConfig) -> Features:
     """
     model_names = {m["model"] for m in a.models}
     blocks, names, dropped = [], [], {}
-    total_weight = 0.0
     for name, spec in config.variables.items():
         if spec.weight == 0:
             continue
@@ -390,19 +396,48 @@ def features(a: Aligned, config: ClusterConfig) -> Features:
             dropped[name] = "absent from " + ", ".join(sorted(missing))
             continue
         values = a.fields[name]
-        if name == "precip3h":
-            values = _transform(values, config.precip_transform)
         valid = ~np.any(np.isnan(values), axis=0)
+        if name == "precip3h":
+            # A step dry for every member says nothing about scenarios: kept in
+            # the vector it would only dilute the other variables (the distance
+            # is an average over entries), all the more with a heavy weight.
+            wet = np.nanmax(np.where(np.isnan(values), 0.0, values), axis=0)
+            valid &= wet >= config.dry_threshold
+            values = _transform(values, config.precip_transform)
+            if not valid.any() and (~np.any(np.isnan(a.fields[name]), axis=0)).any():
+                dropped[name] = f"dry for every member (< {config.dry_threshold} mm / step)"
+                continue
         if not valid.any():
             dropped[name] = "no time step valid for every member"
             continue
-        blocks.append(values[:, valid] / spec.scale * np.sqrt(spec.weight))
-        total_weight += spec.weight * int(valid.sum())
+        n = int(valid.sum())
+        blocks.append(values[:, valid] / spec.scale * np.sqrt(spec.weight / n))
         names.append(name)
     if not blocks:
         raise ValueError("no distance variable available for every model")
-    x = np.concatenate(blocks, axis=1) / np.sqrt(total_weight)
+    x = np.concatenate(blocks, axis=1)
+    if config.centering == "family":
+        x = center_by_family(x, a.members, config)
     return Features(x, names, dropped, x.shape[1])
+
+
+def center_by_family(x: np.ndarray, members: list[Member], config: ClusterConfig) -> np.ndarray:
+    """Anomalies from each family's weighted mean, shifted back to the overall mean.
+
+    A family whose forecast is offset as a whole (one model warmer at a point)
+    then lands on the others: only the spread around its own mean, i.e. its
+    scenarios, separates members. The price: a scenario carried by a whole
+    family, not by the others, disappears too.
+    """
+    w = np.array([m.weight for m in members])
+    fam = np.array([config.family(m.model) for m in members])
+    overall = (w[:, None] * x).sum(axis=0) / w.sum()
+    out = x.copy()
+    for f in np.unique(fam):
+        sel = fam == f
+        mean = (w[sel, None] * x[sel]).sum(axis=0) / w[sel].sum()
+        out[sel] = x[sel] - mean + overall
+    return out
 
 
 def _weighted_nanmean(values: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -544,6 +579,8 @@ class ClusterResult:
     body: dict
     tubing: TubingResult
     timing: dict[str, float] = field(default_factory=dict)
+    aligned: Aligned | None = None
+    target: float | None = None
 
 
 def cluster_point(
@@ -618,6 +655,7 @@ def cluster_point(
             "dropped": feats.dropped,
             "entries": feats.entries,
             "criterion": config.criterion,
+            "centering": config.centering,
             "radius": round(tb.radius, 3),
             "spread": round(float(np.sqrt(tb.total_variance)), 3),
         },
@@ -626,7 +664,7 @@ def cluster_point(
         "most_likely": order[0],
         "config": config.fingerprint,
     }
-    return ClusterResult(body, tb, timing)
+    return ClusterResult(body, tb, timing, a, target)
 
 
 def read_models(

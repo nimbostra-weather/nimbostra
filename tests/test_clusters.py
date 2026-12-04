@@ -304,11 +304,11 @@ def _bimodal_reads():
 
 
 def test_cluster_point_two_scenarios_end_to_end():
-    cfg = config.ClusterConfig().with_criterion("radius=1")
+    cfg = config.ClusterConfig().with_criterion("radius=2")
     res = cluster_point(_bimodal_reads(), 45.9, 6.1, cfg, start=RUN + 3 * H, end=RUN + 48 * H)
     body = res.body
     assert body["members"] == 86
-    assert body["distance"]["criterion"] == "radius=1"
+    assert body["distance"]["criterion"] == "radius=2"
     best = body["clusters"][body["most_likely"]]
     assert best["kind"] == "central"
     assert best["by_model"] == {"ifs-ens": 35, "pearp": 25, "arpege": 1}
@@ -323,7 +323,7 @@ def test_cluster_point_two_scenarios_end_to_end():
 def test_variance_criterion_absorbs_light_members_of_another_mode():
     # Known limit (docs/clusters.md): adding a few warm members hardly changes
     # the weighted variance, so they enter the central cluster and bias its mean.
-    for criterion in ("fraction=0.5", "std=0.25"):
+    for criterion in ("fraction=0.5", "std=0.5"):
         cfg = config.ClusterConfig().with_criterion(criterion)
         body = cluster_point(
             _bimodal_reads(), 45.9, 6.1, cfg, start=RUN + 3 * H, end=RUN + 48 * H
@@ -551,3 +551,85 @@ def test_family_weights_effective_values():
     # A family partly out of the window shares its weight among the rest.
     b = align_members(reads, cfg, None, start=RUN + 54 * H, end=RUN + 66 * H)
     assert {m["model"] for m in b.excluded} == {"arome", "arome-pe"}
+
+
+def test_family_centering_removes_a_family_offset():
+    # Same two scenarios (8 degC apart) in both ensembles, PEARP 6 degC colder.
+    rng = np.random.default_rng(4)
+    t_ens = np.where(np.arange(50) < 35, 5.0, 13.0) + rng.normal(0, 0.2, 50)
+    t_pe = np.where(np.arange(35) < 25, -1.0, 7.0) + rng.normal(0, 0.2, 35)
+    reads = [
+        _read("ifs-ens", range(1, 51), step=3, last=144, t2m=t_ens),
+        _read("pearp", range(35), last=102, t2m=t_pe),
+    ]
+    raw = config.ClusterConfig().with_criterion("radius=2")
+    centred = raw.with_centering("family")
+    assert centred.fingerprint != raw.fingerprint
+    window = {"start": RUN + 3 * H, "end": RUN + 36 * H}
+
+    def mixed(cfg):
+        body = cluster_point(reads, 45.9, 6.1, cfg, **window).body
+        return [c for c in body["clusters"] if len(c["by_model"]) == 2], body
+
+    # Raw values: PEARP's warm members (7) join IFS-ENS's cold ones (5), the
+    # same scenarios are not grouped.
+    assert not any(c["by_model"] == {"ifs-ens": 35, "pearp": 25} for c in mixed(raw)[0])
+    both, body = mixed(centred)
+    assert body["distance"]["centering"] == "family"
+    sizes = sorted(c["size"] for c in both)
+    assert sizes == [25, 60]  # cold scenario 35 + 25, warm 15 + 10
+    # Means stay on raw values: the cold cluster mixes 5 and -1 degC.
+    cold = next(c for c in both if c["size"] == 60)
+    assert -1.0 < cold["series"]["temperature"]["values"][0] < 5.0
+
+
+def test_rain_weight_adds_without_diluting_and_dry_steps_leave():
+    cfg = config.ClusterConfig()
+    assert cfg.variables["precip3h"].weight == 3.0 and cfg.variables["lcc"].weight == 2.0
+    with pytest.raises(ValueError):
+        cfg.with_weights("rh=2")
+    rng = np.random.default_rng(3)
+    # Dry everywhere: rain leaves the distance, which is the same for weights 1 and 3.
+    dry = [_read("pearp", range(35), last=102, t2m=rng.normal(5, 1, 35))]
+    dry[0].series["precip_total"][:, 1:] = 0.0
+    window = {"start": RUN + 3 * H, "end": RUN + 36 * H}
+    x1 = features(align_members(dry, cfg.with_weights("precip3h=1"), None, **window), cfg)
+    a3 = align_members(dry, cfg, None, **window)
+    x3 = features(a3, cfg)
+    assert "precip3h" in x3.dropped and x3.dropped["precip3h"].startswith("dry")
+    assert np.allclose(x1.x, x3.x)
+    # Wet: member 0 rains 2 mm per hour more; the t2m part of the distance is
+    # unchanged by the rain weight, the rain part triples.
+    wet = [_read("pearp", range(35), last=102, t2m=rng.normal(5, 1, 35))]
+    wet[0].series["precip_total"][0, 1:] += 2.0
+    d = {}
+    for w in (1.0, 3.0):
+        c = cfg.with_weights(f"precip3h={w}")
+        f = features(align_members(wet, c, None, **window), c)
+        d[w] = np.sum((f.x[0] - f.x[1]) ** 2)
+    a = align_members(wet, cfg, None, **window)
+    t = a.fields["t2m"]
+    d_t2m = np.mean(((t[0] - t[1]) / 2.0) ** 2)
+    assert d[3.0] - d_t2m == pytest.approx(3 * (d[1.0] - d_t2m))
+
+
+@pytest.mark.parametrize(
+    ("model", "stored"),
+    [
+        # AROME: no total in the packages, rain (tirf) + snow (tsnowp) + graupel (tgrp).
+        ("arome", {"rain": 1.0, "snow": 2.0, "graupel": 0.5}),
+        # ARPEGE: tp (all phases) as precip_total, rain and snow beside it.
+        ("arpege", {"precip_total": 3.5, "rain": 1.0, "snow": 2.5}),
+        # IFS, IFS-ENS: tp (all phases) as precip_total, sf (snow) beside it.
+        ("ifs", {"precip_total": 3.5, "snow": 2.5}),
+        ("ifs-ens", {"precip_total": 3.5, "snow": 2.5}),
+        # AROME-PE: TOTAL_PRECIPITATION as precip, snow beside it.
+        ("arome-pe", {"precip": 3.5, "snow": 2.5}),
+        # PEARP: rain (crr + lsrr) + snow (csfwe + lsfwe), no graupel field.
+        ("pearp", {"rain": 1.0, "snow": 2.5}),
+    ],
+)
+def test_distance_uses_total_precipitation_of_every_model(model, stored):
+    series = {k: np.full((1, 2), v) for k, v in stored.items()}
+    total = align.total_precipitation(series)
+    assert total.tolist() == [[3.5, 3.5]]  # all phases, water equivalent, never rain alone
