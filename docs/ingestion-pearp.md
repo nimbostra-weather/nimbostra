@@ -127,10 +127,29 @@ member × time × lat × lon), découpé sur la France + ~100 km.
 - Mémoire : les champs décodés sont écrits au fil de la lecture dans un
   fichier tampon par variable (`<run>.zarr.spool`, à côté du store, ~3 Go sur
   disque, supprimé à la fin), puis chaque variable est assemblée et écrite à
-  son tour. Pic mesuré sur un run synthétique de taille réelle (35 membres,
-  67 échéances, 16 champs, grille EURAT01 complète en entrée) : ~0,4 Go
-  d'allocations, ~0,65 Go de RSS. `MemoryMax=3G` dans l'unité laisse de la
-  marge (voir « Incident du 2026-12-03 »).
+  son tour. Pic mesuré sur le vrai run 2026-12-03 00z (37 311 champs,
+  15 variables, 67 échéances) : **757 Mo de RSS** (~0,65 Go sur un run
+  synthétique de même taille). `MemoryMax=3G` dans l'unité est sûr (voir
+  « Incident du 2026-12-03 »).
+- Le « Mem peak » de `systemctl status` (ou `MemoryPeak`) n'est pas la
+  mémoire du processus : il compte toute la mémoire du cgroup, cache de pages
+  compris (fichiers GRIB lus, ~11 Go par run, tampon, Zarr écrit). Sur le même
+  run, il affichait 13,1 Go avec `MemoryMax=20G`, pour 757 Mo de RSS. Ce cache
+  est libéré à la demande : sous `MemoryMax=3G`, le noyau le récupère au lieu
+  de tuer le processus. Pour mesurer le vrai pic, lire le RSS, par exemple :
+
+  ```bash
+  cd src && ../.venv/bin/python -c "
+  import resource, subprocess, sys
+  subprocess.run([sys.executable, '-m', 'ingest.mf_paquets_convert', 'convert',
+                  '--model', 'pearp', '--out', '../data/oomtest'])
+  print('pic RSS (Mo):', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)"
+  rm -rf ../data/oomtest
+  ```
+
+  (conversion du dernier run brut dans un dossier jetable, sans `--keep` ;
+  pas sous `/tmp`, en tmpfs sur Debian 13, donc en RAM ; adapter `../data`
+  au `DATA_DIR` du `.env`).
 
 Exploitation : `deploy/systemd/nimbostra-pearp.service` et `.timer` (toutes
 les 10 min, un seul run brut gardé), seuil d'alerte de fraîcheur 24 h ; voir
