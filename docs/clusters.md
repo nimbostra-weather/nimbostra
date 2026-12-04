@@ -126,20 +126,39 @@ deux avec leur poids plein » ; la décision du 2026-12-03 (vecteur fixe)
 
 Normalisation par **échelles fixes** (dans `weights.yml`) : une différence
 de 2 °C, de 1 unité de √(mm/3 h), de 3 m/s par composante de vent ou de
-30 % de nébulosité basse compte pour 1. Distance = moyenne quadratique
-pondérée sur toutes les entrées (variable × échéance) valides pour tous
-les membres. Avantages : unités comparables, distance indépendante de la
-longueur de la fenêtre, seuils absolus interprétables. L'alternative,
+30 % de nébulosité basse compte pour 1. Carré de la distance = **somme sur
+les variables** de poids × moyenne sur les échéances valides de
+(écart / échelle)². Une distance de 1 = un écart d'une échelle sur une
+variable de poids 1, tout au long de la fenêtre (2 °C de t2m, par exemple).
+Avantages : unités comparables, distance indépendante de la longueur de la
+fenêtre, seuils absolus interprétables, et augmenter le poids d'une
+variable ajoute à la distance **sans diluer les autres**. (Jusqu'au
+2026-12-04, les variables étaient moyennées entre elles : les distances et
+rayons de cette version étaient environ deux fois plus petits.) L'alternative,
 normaliser par l'écart-type de l'ensemble du jour, gonfle le bruit quand
 la dispersion est quasi nulle (pluie nulle partout).
 
-Poids des variables dans la distance : t2m 1, pluie 1, lcc 1, vent 0,5 par
-composante (le vent pèse donc comme une variable). **Choix ouvert.**
+Poids des variables dans la distance : **pluie 3** (décision de Lionel,
+2026-12-04 : la pluie est primordiale), **lcc 2** (idem), t2m 1, vent 0,5
+par composante (le vent pèse donc comme une variable). Total des poids : 7,
+dont 5 pour pluie et nébulosité basse. Avec la racine carrée et
+l'échelle 1, le poids 3 revient à une échelle de 1/√3 ≈ 0,58 √mm : 0,3 mm
+contre 0 mm sur 3 h pèse déjà autant que 2 °C d'écart permanent.
 
-**Pluie** : cumul 3 h transformé par racine carrée (`precip_transform` :
+**Précipitations totales** (`precip3h`) : toutes phases en équivalent eau
+(pluie + neige + graupel), jamais la pluie seule. Selon le modèle :
+AROME = tirf + tsnowp + tgrp (pas de total dans les paquets) ; ARPEGE, IFS
+et IFS-ENS = tp ; AROME-PE = TOTAL_PRECIPITATION ; PEARP = (crr + lsrr) +
+(csfwe + lsfwe), sans graupel (aucun champ graupel dans les fichiers PEARP,
+ni dans ARPEGE, IFS et AROME-PE en dehors de leur total). Testé modèle par
+modèle. Cumul 3 h transformé par racine carrée (`precip_transform` :
 `sqrt`, `log1p` ou `none`), pour qu'une averse de 20 mm n'écrase pas tout
 le reste. Une entrée (variable, échéance) où un membre a un NaN est retirée
-pour tous (ex. lcc d'AROME-PE absente à +0 h).
+pour tous (ex. lcc d'AROME-PE absente à +0 h). Une échéance **sèche pour
+tous les membres** (moins de `dry_threshold` = 0,1 mm) est aussi retirée
+pour la pluie ; si toute la fenêtre est sèche, la pluie sort de la distance
+(`dropped: dry for every member`) et le poids 3 ne change rien : par temps
+sec (Annecy le 4/12), seuls t2m, vent et lcc décident.
 
 ### Pondération
 
@@ -286,13 +305,14 @@ Banc lancé par Lionel sur le serveur, IFS-ENS + PEARP (runs 12z du
 
 **Diagnostic :**
 
-1. **Critère relatif.** Dispersion totale 0,38 en unités normalisées
-   (temps calme, pluie nulle), rayon central 0,29. Le critère `fraction=0.5`
-   cale le rayon sur la dispersion du jour : quand tous les membres sont
-   proches, le moindre écart systématique dépasse le rayon. Un écart de
-   1,4 °C de t2m seule vaut 1,4 / 2 × √(1/4) = 0,35 > 0,29. Avec un rayon
-   absolu de 1 (≈ 4 °C sur la seule t2m), les deux ensembles tomberaient
-   dans le même cluster central.
+1. **Critère relatif.** Dispersion totale 0,38 en unités normalisées de
+   l'époque (temps calme, pluie nulle), rayon central 0,29. Le critère
+   `fraction=0.5` cale le rayon sur la dispersion du jour : quand tous les
+   membres sont proches, le moindre écart systématique dépasse le rayon. Un
+   écart de 1,4 °C de t2m seule valait 1,4 / 2 × √(1/4) = 0,35 > 0,29. Avec
+   la distance actuelle (somme des variables), le même écart vaut 0,7 ; un
+   rayon absolu de 2 (≈ 4 °C sur la seule t2m) réunirait les deux
+   ensembles.
 2. **Biais de modèle, cause probable : la correction d'altitude.** Même run
    (12z), donc pas de décalage de run. À Annecy (MNT 450 m), l'orographie
    lissée d'IFS-ENS à 0,25° est bien plus haute que celle de PEARP à 0,1° ;
@@ -329,7 +349,8 @@ Commande de comparaison :
 cd src
 python -m clusters.bench --models ifs-ens,pearp --points 30 --repeat 0 --bias \
     --window 0:48 --window 48:96 \
-    --criterion fraction=0.5 --criterion radius=0.5 --criterion radius=1 \
+    --criterion fraction=0.5 --criterion radius=2 --criterion radius=3 \
+    --weights precip3h=1,lcc=1 --weights precip3h=3,lcc=2 \
     --centering none --centering family
 ```
 

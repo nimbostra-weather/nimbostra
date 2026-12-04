@@ -50,13 +50,15 @@ class ClusterConfig:
     # "family": distance on anomalies from each family's mean (removes a model
     # family's systematic offset); "none": raw values.
     centering: str = "none"
+    # 3 h steps where every member has less than this (mm) leave the distance.
+    dry_threshold: float = 0.1
     variables: dict[str, DistanceVariable] = field(
         default_factory=lambda: {
             "t2m": DistanceVariable(1.0, 2.0),
-            "precip3h": DistanceVariable(1.0, 1.0),
+            "precip3h": DistanceVariable(3.0, 1.0),
             "u10": DistanceVariable(0.5, 3.0),
             "v10": DistanceVariable(0.5, 3.0),
-            "lcc": DistanceVariable(1.0, 30.0),
+            "lcc": DistanceVariable(2.0, 30.0),
         }
     )
     central_variance_fraction: float = 0.5
@@ -104,6 +106,18 @@ class ClusterConfig:
         if self.central_std is not None:
             return f"std={self.central_std:g}"
         return f"fraction={self.central_variance_fraction:g}"
+
+    def with_weights(self, text: str) -> ClusterConfig:
+        """Copy with distance weights changed, e.g. ``precip3h=1,lcc=1``."""
+        from dataclasses import replace
+
+        variables = dict(self.variables)
+        for item in filter(None, text.split(",")):
+            name, _, value = item.partition("=")
+            if name not in variables:
+                raise ValueError(f"unknown distance variable {name!r}")
+            variables[name] = DistanceVariable(float(value), variables[name].scale)
+        return replace(self, variables=variables, fingerprint="")
 
     def with_centering(self, centering: str) -> ClusterConfig:
         from dataclasses import replace
@@ -158,6 +172,7 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         ],
         "transform": cfg.precip_transform,
         "centering": cfg.centering,
+        "dry": cfg.dry_threshold,
         "variables": {k: [v.weight, v.scale] for k, v in sorted(cfg.variables.items())},
         "tubing": [cfg.central_variance_fraction, cfg.central_std, cfg.central_radius],
         "duplicates": {k: list(v) for k, v in sorted(cfg.duplicates.items())},
@@ -190,6 +205,7 @@ def from_dict(data: dict) -> ClusterConfig:
         "timezone": str(hourly.get("timezone", "UTC")),
         "precip_transform": str(distance.get("precip_transform", "sqrt")),
         "centering": str(distance.get("centering", "none")),
+        "dry_threshold": float(distance.get("dry_threshold", 0.1)),
         "central_variance_fraction": float(tubing.get("central_variance_fraction", 0.5)),
         "central_std": _opt_float(tubing.get("central_std")),
         "central_radius": _opt_float(tubing.get("central_radius")),

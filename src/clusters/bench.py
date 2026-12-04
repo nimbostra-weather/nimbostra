@@ -20,6 +20,7 @@ import os
 import random
 import statistics
 import time
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
@@ -80,6 +81,12 @@ def main(argv: list[str] | None = None) -> int:
         "(repeatable, combined with every --criterion; default: weights.yml)",
     )
     parser.add_argument(
+        "--weights",
+        action="append",
+        help="distance weights to compare, e.g. precip3h=1,lcc=1 (repeatable, combined "
+        "with the other options; unnamed variables keep weights.yml)",
+    )
+    parser.add_argument(
         "--bias", action="store_true", help="print the mean of each model per window and point"
     )
     parser.add_argument("--seed", type=int, default=1)
@@ -92,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     configs = [base.with_criterion(c) for c in args.criterion] if args.criterion else [base]
     if args.centering:
         configs = [c.with_centering(x) for c in configs for x in args.centering]
+    if args.weights:
+        configs = [c.with_weights(w) for c in configs for w in args.weights]
     models = [m.strip() for m in args.models.split(",") if m.strip()]
     stores = {m: RunStore(data_dir / m, m) for m in models}
     dem = open_dem(data_dir)
@@ -174,7 +183,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _label(cfg) -> str:
-    return f"{cfg.criterion} centering={cfg.centering}"
+    v = cfg.variables
+    return (
+        f"{cfg.criterion} centering={cfg.centering} "
+        f"rain={v['precip3h'].weight:g} lcc={v['lcc'].weight:g}"
+    )
 
 
 LAPSE = 0.0065
@@ -265,6 +278,7 @@ class Quality:
         self.single = 0
         self.seen = 0
         self.mixed: list[float] = []
+        self.wet = Counter()
 
     def add(self, body: dict) -> None:
         self.counts.append(len(body["clusters"]))
@@ -277,6 +291,12 @@ class Quality:
             if len({families[m] for m in c["by_model"]}) > 1:
                 mixed += c["probability"]
         self.mixed.append(mixed)
+        kind = "dry" if "precip3h" in body["distance"]["dropped"] else "wet"
+        self.wet[kind] += 1
+        self.wet[f"{kind}_clusters"] += len(body["clusters"])
+        self.wet[f"{kind}_single"] += sum(
+            len(c["by_model"]) == 1 and len(body["models"]) > 1 for c in body["clusters"]
+        )
 
     def __str__(self) -> str:
         if not self.counts:
@@ -285,7 +305,13 @@ class Quality:
             f"clusters median {statistics.median(self.counts)} max {max(self.counts)}; "
             f"central p median {statistics.median(self.central):.2f}; "
             f"p in multi-family clusters median {statistics.median(self.mixed):.2f}; "
-            f"single-model clusters {self.single}/{self.seen}"
+            + "".join(
+                f"{k}: {self.wet[k]} cases, {self.wet[k + '_clusters'] / self.wet[k]:.1f} "
+                f"clusters, single-model {self.wet[k + '_single']}/{self.wet[k + '_clusters']}; "
+                for k in ("wet", "dry")
+                if self.wet[k]
+            )
+            + f"single-model clusters {self.single}/{self.seen}"
         )
 
 
