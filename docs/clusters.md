@@ -271,6 +271,73 @@ un trou ponctuel d'une autre variable (lcc absente à +0 h chez AROME-PE) n'y
 apparaît pas. Taille mesurée : ~6 Ko par cluster en JSON (test à trois modèles, 48 h), numéros de
 membres compris ; `members` pourra passer sur demande si la réponse grossit.
 
+## Premières mesures réelles (2026-12-04)
+
+Banc lancé par Lionel sur le serveur, IFS-ENS + PEARP (runs 12z du
+04/12), critère `fraction=0.5` seul.
+
+- **Temps** : lecture des deux modèles 23 ms à froid, 36 ms à chaud ;
+  alignement (séries horaires comprises) 39 ms ; tubing 0,4 ms. Total
+  sous 0,1 s : **pas de Redis pour l'instant**.
+- **Constat** : 148 clusters sur 204 ne contiennent qu'un modèle. À Annecy
+  (fenêtre 0–48 h, temps sec), un tube PEARP pur (p = 0,46, 5,9 → 4,9 °C) et
+  un tube IFS-ENS pur (p = 0,40, 7,3 → 6,5 °C), cluster central à 0,04 : les
+  clusters séparent **les modèles**, pas des scénarios.
+
+**Diagnostic :**
+
+1. **Critère relatif.** Dispersion totale 0,38 en unités normalisées
+   (temps calme, pluie nulle), rayon central 0,29. Le critère `fraction=0.5`
+   cale le rayon sur la dispersion du jour : quand tous les membres sont
+   proches, le moindre écart systématique dépasse le rayon. Un écart de
+   1,4 °C de t2m seule vaut 1,4 / 2 × √(1/4) = 0,35 > 0,29. Avec un rayon
+   absolu de 1 (≈ 4 °C sur la seule t2m), les deux ensembles tomberaient
+   dans le même cluster central.
+2. **Biais de modèle, cause probable : la correction d'altitude.** Même run
+   (12z), donc pas de décalage de run. À Annecy (MNT 450 m), l'orographie
+   lissée d'IFS-ENS à 0,25° est bien plus haute que celle de PEARP à 0,1° ;
+   la correction à −6,5 K/km réchauffe donc plus IFS-ENS. Par inversion
+   (décembre, vallée), l'air réel ne se réchauffe pas en descendant : la
+   correction standard surestime la température de la vallée, d'autant plus
+   que l'orographie du modèle est haute. À vérifier avec `--bias`, qui
+   donne pour chaque modèle l'orographie, t2m corrigée et brute, la
+   dispersion interne, la pluie, le vent et la nébulosité basse, et sur
+   l'ensemble des points la corrélation entre écart de t2m et écart
+   d'orographie. Si l'écart brut est faible et l'écart corrigé fort, c'est
+   la correction.
+3. Autres sources possibles, visibles dans `--bias` : nébulosité basse
+   (stratus d'inversion traités différemment par Météo-France et l'ECMWF),
+   vent faible.
+
+**Options dans le banc :**
+
+- `--criterion radius=R` (absolu), `std=S`, `fraction=F` ;
+- `--centering family` (nouveau, `distance.centering` dans `weights.yml`) :
+  distance calculée sur les **anomalies** par rapport à la moyenne de chaque
+  famille. Le décalage d'ensemble d'une famille disparaît, seuls ses
+  scénarios internes comptent ; les moyennes de cluster restent en valeurs
+  brutes. Prix : un désaccord réel entre familles (IFS voit un front, PEARP
+  non) disparaît aussi de la distance. À réserver au cas où le biais
+  domine.
+- `--bias` : tableau des moyennes par modèle (voir ci-dessus).
+- Résumé par configuration : clusters mono-modèle et probabilité portée
+  par les clusters qui mélangent au moins deux familles.
+
+Commande de comparaison :
+
+```bash
+cd src
+python -m clusters.bench --models ifs-ens,pearp --points 30 --repeat 0 --bias \
+    --window 0:48 --window 48:96 \
+    --criterion fraction=0.5 --criterion radius=0.5 --criterion radius=1 \
+    --centering none --centering family
+```
+
+**Avis provisoire** : le critère relatif est en cause dans tous les cas ;
+passer au rayon absolu est probablement nécessaire. Le centrage par famille
+et la correction d'altitude (gradient moins fort, ou limité, par
+inversion) restent à départager avec `--bias` sur données réelles.
+
 ## Risque principal à vérifier sur données réelles
 
 Les modèles ont des biais systématiques (température d'AROME vs IFS en

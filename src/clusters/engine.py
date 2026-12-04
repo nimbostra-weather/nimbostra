@@ -402,7 +402,28 @@ def features(a: Aligned, config: ClusterConfig) -> Features:
     if not blocks:
         raise ValueError("no distance variable available for every model")
     x = np.concatenate(blocks, axis=1) / np.sqrt(total_weight)
+    if config.centering == "family":
+        x = center_by_family(x, a.members, config)
     return Features(x, names, dropped, x.shape[1])
+
+
+def center_by_family(x: np.ndarray, members: list[Member], config: ClusterConfig) -> np.ndarray:
+    """Anomalies from each family's weighted mean, shifted back to the overall mean.
+
+    A family whose forecast is offset as a whole (one model warmer at a point)
+    then lands on the others: only the spread around its own mean, i.e. its
+    scenarios, separates members. The price: a scenario carried by a whole
+    family, not by the others, disappears too.
+    """
+    w = np.array([m.weight for m in members])
+    fam = np.array([config.family(m.model) for m in members])
+    overall = (w[:, None] * x).sum(axis=0) / w.sum()
+    out = x.copy()
+    for f in np.unique(fam):
+        sel = fam == f
+        mean = (w[sel, None] * x[sel]).sum(axis=0) / w[sel].sum()
+        out[sel] = x[sel] - mean + overall
+    return out
 
 
 def _weighted_nanmean(values: np.ndarray, w: np.ndarray) -> np.ndarray:
@@ -544,6 +565,8 @@ class ClusterResult:
     body: dict
     tubing: TubingResult
     timing: dict[str, float] = field(default_factory=dict)
+    aligned: Aligned | None = None
+    target: float | None = None
 
 
 def cluster_point(
@@ -618,6 +641,7 @@ def cluster_point(
             "dropped": feats.dropped,
             "entries": feats.entries,
             "criterion": config.criterion,
+            "centering": config.centering,
             "radius": round(tb.radius, 3),
             "spread": round(float(np.sqrt(tb.total_variance)), 3),
         },
@@ -626,7 +650,7 @@ def cluster_point(
         "most_likely": order[0],
         "config": config.fingerprint,
     }
-    return ClusterResult(body, tb, timing)
+    return ClusterResult(body, tb, timing, a, target)
 
 
 def read_models(

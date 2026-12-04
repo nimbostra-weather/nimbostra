@@ -551,3 +551,33 @@ def test_family_weights_effective_values():
     # A family partly out of the window shares its weight among the rest.
     b = align_members(reads, cfg, None, start=RUN + 54 * H, end=RUN + 66 * H)
     assert {m["model"] for m in b.excluded} == {"arome", "arome-pe"}
+
+
+def test_family_centering_removes_a_family_offset():
+    # Same two scenarios (8 degC apart) in both ensembles, PEARP 6 degC colder.
+    rng = np.random.default_rng(4)
+    t_ens = np.where(np.arange(50) < 35, 5.0, 13.0) + rng.normal(0, 0.2, 50)
+    t_pe = np.where(np.arange(35) < 25, -1.0, 7.0) + rng.normal(0, 0.2, 35)
+    reads = [
+        _read("ifs-ens", range(1, 51), step=3, last=144, t2m=t_ens),
+        _read("pearp", range(35), last=102, t2m=t_pe),
+    ]
+    raw = config.ClusterConfig().with_criterion("radius=1")
+    centred = raw.with_centering("family")
+    assert centred.fingerprint != raw.fingerprint
+    window = {"start": RUN + 3 * H, "end": RUN + 36 * H}
+
+    def mixed(cfg):
+        body = cluster_point(reads, 45.9, 6.1, cfg, **window).body
+        return [c for c in body["clusters"] if len(c["by_model"]) == 2], body
+
+    # Raw values: PEARP's warm members (7) join IFS-ENS's cold ones (5), the
+    # same scenarios are not grouped.
+    assert not any(c["by_model"] == {"ifs-ens": 35, "pearp": 25} for c in mixed(raw)[0])
+    both, body = mixed(centred)
+    assert body["distance"]["centering"] == "family"
+    sizes = sorted(c["size"] for c in both)
+    assert sizes == [25, 60]  # cold scenario 35 + 25, warm 15 + 10
+    # Means stay on raw values: the cold cluster mixes 5 and -1 degC.
+    cold = next(c for c in both if c["size"] == 60)
+    assert -1.0 < cold["series"]["temperature"]["values"][0] < 5.0
