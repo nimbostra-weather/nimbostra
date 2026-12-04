@@ -520,8 +520,20 @@ def estimate(plan: RunPlan, rate_per_second: float, mb_per_field: float = 0.6) -
 # consecutive 429 on DescribeCoverage over 35 s while GetCoverage calls succeeded),
 # hence a disk cache so that they are rarely needed. The quotas are counted per
 # calendar minute (2026-12-02: a GetCapabilities at the start of a minute passes much
-# more often), so a 429 waits for the next minute, up to this many times.
-METADATA_429_TRIES = 5
+# more often), but most GetCapabilities still got a 429 on 2026-12-04 with one try per
+# minute. So: quick retries (1, 2, 4, 8, 16, 32 s), each capped at the start of the
+# next minute so that a reset is never overslept, up to this many times (~7 min).
+# Both can be changed with AROME_PE_METADATA_TRIES / AROME_PE_METADATA_MAX_WAIT or the
+# --metadata-tries / --metadata-max-wait options.
+METADATA_429_TRIES = 15
+METADATA_429_MAX_WAIT = 32.0
+
+
+def metadata_retry_settings(env: dict[str, str] | None = None) -> tuple[int, float]:
+    env = os.environ if env is None else env
+    tries = int(env.get("AROME_PE_METADATA_TRIES") or METADATA_429_TRIES)
+    max_wait = float(env.get("AROME_PE_METADATA_MAX_WAIT") or METADATA_429_MAX_WAIT)
+    return tries, max_wait
 
 
 def get_xml(
@@ -529,9 +541,13 @@ def get_xml(
     operation: str,
     params: list[tuple[str, str]],
     member: int = 0,
-    tries_429: int = METADATA_429_TRIES,
+    tries_429: int | None = None,
+    max_wait_429: float | None = None,
 ) -> str:
     """GetCapabilities / DescribeCoverage through the client's auth and rate limiter."""
+    env_tries, env_wait = metadata_retry_settings()
+    tries_429 = env_tries if tries_429 is None else tries_429
+    max_wait_429 = env_wait if max_wait_429 is None else max_wait_429
     url = client.model.service_url(member, operation)
     refreshed = False
     throttled = 0
@@ -557,7 +573,11 @@ def get_xml(
             if throttled >= tries_429:
                 raise WcsError(f"{operation}: still throttled after {throttled + 1} attempts")
             hint = parse_retry_after(resp)
-            wait = hint if hint is not None else client.seconds_to_next_minute()
+            if hint is not None:
+                wait = hint
+            else:
+                backoff = min(max_wait_429, 2.0**throttled)
+                wait = min(backoff, client.seconds_to_next_minute())
             throttled += 1
             logger.warning("429 on %s, waiting %.0fs", operation, wait)
             client.limiter.pause(wait)
@@ -594,17 +614,22 @@ def fetch_time_axis(client: WcsClient, coverage: str) -> list[int]:
 class MetadataCache:
     """Disk cache of GetCapabilities and of the time axis per run hour.
 
-    ``capabilities.xml`` is reused while younger than ``max_age`` seconds, and as a
-    fallback (up to ``fallback_age``) when the live call fails. The time axis of a
-    run hour (03, 09, 15, 21 UTC) does not change from day to day, so it is asked
-    once and then read from ``time_axes.json``.
+    ``capabilities.xml`` is reused as is while younger than ``max_age`` seconds.
+    Older, it still gives the indicator names (they do not change from run to run)
+    for up to ``fallback_age``: GetCapabilities is then asked at most once every
+    ``refresh_age``, and not again within ``retry_age`` of a failure (2026-12-04:
+    every GetCapabilities refused for hours while GetCoverage passed). The time
+    axis of a run hour (03, 09, 15, 21 UTC) does not change from day to day, so it
+    is asked once and then read from ``time_axes.json``.
     """
 
     def __init__(
         self,
         root: Path,
         max_age: float = 300.0,
-        fallback_age: float = 6 * 3600.0,
+        fallback_age: float = 7 * 86400.0,
+        refresh_age: float = 86400.0,
+        retry_age: float = 6 * 3600.0,
         clock=None,
     ) -> None:
         import time
@@ -612,7 +637,23 @@ class MetadataCache:
         self.root = Path(root)
         self.max_age = max_age
         self.fallback_age = fallback_age
+        self.refresh_age = refresh_age
+        self.retry_age = retry_age
         self._clock = clock or time.time
+
+    @property
+    def _failed(self) -> Path:
+        return self.root / "capabilities.failed"
+
+    def note_failure(self) -> None:
+        _atomic_write(self._failed, str(self._clock()).encode())
+
+    def should_ask(self) -> bool:
+        """Is a live GetCapabilities worth it (names old, no recent failure)?"""
+        if self.capabilities(self.refresh_age) is not None:
+            return False
+        p = self._failed
+        return not (p.exists() and self._clock() - p.stat().st_mtime <= self.retry_age)
 
     @property
     def _caps(self) -> Path:
@@ -642,12 +683,22 @@ class MetadataCache:
         _atomic_write(self._axes, json.dumps(axes, sort_keys=True).encode())
 
 
-def _capabilities_text(client: WcsClient, cache: MetadataCache | None) -> str:
+def _capabilities_text(client: WcsClient, cache: MetadataCache | None) -> tuple[str, bool]:
+    """GetCapabilities text, and whether it is current (live or younger than max_age).
+
+    A text that is not current only gives the indicator names: the run to fetch is
+    then the expected one, checked by the GetCoverage canaries.
+    """
     if cache is not None:
         fresh = cache.capabilities(cache.max_age)
         if fresh is not None:
             logger.info("GetCapabilities from cache")
-            return fresh
+            return fresh, True
+        if not cache.should_ask():
+            names = cache.capabilities(cache.fallback_age)
+            if names is not None:
+                logger.info("GetCapabilities skipped, indicator names from the cached copy")
+                return names, False
     try:
         text = get_xml(
             client,
@@ -657,14 +708,25 @@ def _capabilities_text(client: WcsClient, cache: MetadataCache | None) -> str:
     except WcsAuthError:
         raise
     except WcsError as exc:
+        if cache is not None:
+            cache.note_failure()
         stale = cache.capabilities(cache.fallback_age) if cache is not None else None
         if stale is None:
             raise
-        logger.warning("GetCapabilities failed (%s), using the cached copy", exc)
-        return stale
+        logger.warning("GetCapabilities failed (%s), indicator names from the cached copy", exc)
+        return stale, False
     if cache is not None:
         cache.save_capabilities(text)
-    return text
+    return text, True
+
+
+# Earliest time after the nominal run time when a run is worth probing (the canaries
+# say whether it is complete).
+PUBLICATION_DELAY = timedelta(hours=3)
+
+
+def expected_run(now: datetime, hours: Iterable[int]) -> datetime:
+    return latest_run_guess(now - PUBLICATION_DELAY, hours)
 
 
 def discover(
@@ -673,25 +735,40 @@ def discover(
     cache: MetadataCache | None = None,
     describe: bool = True,
     hours: Iterable[int] = FETCH_RUN_HOURS,
+    now: datetime | None = None,
 ) -> Resolution:
     """Resolve indicators and lead times for ``run`` (or the latest complete run at ``hours``).
 
-    At most 2 calls, usually 1 or 0 with a cache. A failed DescribeCoverage falls
-    back to the default lead times instead of failing.
+    At most 2 calls, usually 1 or 0 with a cache. When GetCapabilities is not
+    current (skipped or refused), the indicator names come from the cached copy and
+    the run is the expected one: the canaries of ``fetch`` say whether it is out.
+    A failed DescribeCoverage falls back to the default lead times instead of failing.
     """
-    keys = parse_capabilities(_capabilities_text(client, cache))
-    if run is None:
-        runs = latest_complete_runs(keys, hours)
-        if not runs:
-            hh = "/".join(f"{h:02d}z" for h in sorted(hours))
-            raise WcsError(f"no {hh} run with every required variable in GetCapabilities")
+    text, current = _capabilities_text(client, cache)
+    keys = parse_capabilities(text)
+    hh = "/".join(f"{h:02d}z" for h in sorted(set(hours)))
+    runs = latest_complete_runs(keys, hours)
+    if run is None and runs:
         run = runs[0]
-    res = resolve(keys, run)
+        if not current:
+            run = max(run, expected_run(now or datetime.now(UTC), hours))
+    if run is None:
+        raise WcsError(f"no {hh} run with every required variable in GetCapabilities")
+    known = {k.run for k in keys}
+    if run in known:
+        res = resolve(keys, run)
+    else:
+        # Not listed in the cached copy: same indicators as the latest listed run.
+        template = runs[0] if runs else max(known)
+        res = resolve(keys, template)
+        res.run = run
+        res.steps_seconds, res.steps_source = default_steps(run), "default"
+        logger.info("run %s from cached names (listed: %s)", format_run(run), format_run(template))
     cached = cache.time_axis(run) if cache is not None else None
     if cached:
         res.steps_seconds, res.steps_source = list(cached), "cache"
         return res
-    if not describe:
+    if not describe or not current:
         return res
     t2m = next(v for s, v in res.variables() if s.name == "t2m")
     try:
@@ -1100,8 +1177,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--out", type=Path, default=Path(os.environ.get("DATA_DIR", "data/zarr")) / MODEL.name
     )
+    ap.add_argument(
+        "--metadata-tries",
+        type=int,
+        help=f"429 retries of GetCapabilities/DescribeCoverage (default {METADATA_429_TRIES}, "
+        "or $AROME_PE_METADATA_TRIES)",
+    )
+    ap.add_argument(
+        "--metadata-max-wait",
+        type=float,
+        help=f"longest wait between them in s (default {METADATA_429_MAX_WAIT:g}, "
+        "or $AROME_PE_METADATA_MAX_WAIT)",
+    )
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
+    if args.metadata_tries is not None:
+        os.environ["AROME_PE_METADATA_TRIES"] = str(args.metadata_tries)
+    if args.metadata_max_wait is not None:
+        os.environ["AROME_PE_METADATA_MAX_WAIT"] = str(args.metadata_max_wait)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

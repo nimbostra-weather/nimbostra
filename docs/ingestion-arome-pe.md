@@ -135,13 +135,21 @@ au-delà, rien n'est lancé.
 tôt que `GetCoverage` : le 2026-11-27, 8 refus 429 de suite en 35 s alors que
 les champs passaient sans problème. D'où :
 
-- un cache disque dans le dossier brut : `capabilities.xml`, réutilisé
-  pendant 5 minutes, ou jusqu'à 6 h si l'appel échoue ; et `time_axes.json`,
-  qui garde les échéances par heure de run (03, 09, 15, 21 UTC), demandées
-  une seule fois ;
-- sur un 429, une attente jusqu'au début de la minute suivante (les quotas
-  sont comptés par minute pleine ; un GetCapabilities en début de minute
-  passe bien plus souvent, constat du 2026-12-02), 5 fois au plus ;
+- un cache disque dans le dossier brut : `capabilities.xml`, réutilisé tel
+  quel pendant 5 minutes ; et `time_axes.json`, qui garde les échéances par
+  heure de run (03, 09, 15, 21 UTC), demandées une seule fois ;
+- `GetCapabilities` n'est redemandé qu'une fois par jour, et pas dans les
+  6 h qui suivent un échec (le 2026-12-04, tous les appels étaient refusés
+  pendant des heures alors que `GetCoverage` passait). Entre-temps, les noms
+  d'indicateurs viennent de la copie en cache (valable 7 jours ; ils ne
+  changent pas d'un run à l'autre) et le run visé est le run attendu : le
+  dernier 09z ou 21z vieux d'au moins 3 h. Ce sont les deux sondes
+  `GetCoverage` de `fetch` qui disent s'il est publié ;
+- sur un 429, des essais rapprochés (1, 2, 4, 8, 16 puis 32 s, sans jamais
+  dépasser le début de la minute suivante, où le compteur repart), 15 fois
+  au plus (~7 min). Réglables par `--metadata-tries` et
+  `--metadata-max-wait`, ou `AROME_PE_METADATA_TRIES` et
+  `AROME_PE_METADATA_MAX_WAIT` ;
 - en cas d'échec, les échéances par défaut, et un message clair avec le
   code de sortie 1 au lieu d'une trace Python.
 

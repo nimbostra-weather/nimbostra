@@ -7,7 +7,7 @@ import io
 import json
 import random
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import numpy as np
@@ -584,16 +584,22 @@ class ThrottledMetadata(FakeWcs):
         return super().__call__(request)
 
 
-def test_metadata_429_waits_for_each_next_minute_then_fails_cleanly():
+def test_metadata_429_retries_fast_without_overslepping_a_minute_then_fails():
     wcs = ThrottledMetadata()
     client = make_client(wcs)
     clock = client.limiter._clock.__self__
     clock.now = 20.0  # second 20 of a minute
+    waits = []
+    pause = client.limiter.pause
+    client.limiter.pause = lambda s: (waits.append(s), pause(s))
     with pytest.raises(arome_pe.WcsError, match="still throttled"):
         discover(client)
-    # One wait per 429 until just after the next full minute: 00:20 -> 05:00.5.
-    assert clock.now == pytest.approx(300.5, abs=0.5)
+    assert waits[:5] == [1.0, 2.0, 4.0, 8.0, 16.0]
+    # 00:51 + 32 s would pass 01:00: capped at the next minute (+0.5 s).
+    assert waits[5] == pytest.approx(9.5)
+    assert max(waits) <= arome_pe.METADATA_429_MAX_WAIT
     assert wcs.count("GetCapabilities") == arome_pe.METADATA_429_TRIES + 1
+    assert clock.now < 8 * 60
 
 
 def test_capabilities_cache_and_stale_fallback(tmp_path):
@@ -612,11 +618,31 @@ def test_capabilities_cache_and_stale_fallback(tmp_path):
     res = discover(make_client(again), cache=cache)
     assert again.calls == [] and res.steps_source == "cache" and res.run == RUN
 
-    # Older than max_age: asked again; if throttled, the stale copy is used.
+    # Older than max_age but younger than a day: not asked, names from the cache,
+    # run = the expected one (the canaries of fetch check it).
     now[0] += 3600
+    quiet = FakeWcs()
+    res = discover(make_client(quiet), cache=cache, now=RUN + timedelta(hours=4))
+    assert quiet.calls == [] and res.run == RUN
+    next_run = datetime(2026, 11, 27, 21, tzinfo=UTC)
+    res = discover(make_client(quiet), cache=cache, now=next_run + timedelta(hours=3, minutes=5))
+    assert quiet.calls == [] and res.run == next_run
+    assert res.indicators["t2m"].startswith("TEMPERATURE") and res.steps_seconds[-1] == 51 * 3600
+
+    # Older than a day: asked; if refused, names from the cache, and no new try
+    # within retry_age.
+    now[0] += 86400
     throttled = ThrottledMetadata()
-    res = discover(make_client(throttled), cache=cache)
-    assert res.run == RUN and throttled.count("GetCapabilities") == 6
+    res = discover(make_client(throttled), cache=cache, now=next_run + timedelta(hours=4))
+    assert res.run == next_run
+    assert throttled.count("GetCapabilities") == arome_pe.METADATA_429_TRIES + 1
+    now[0] += 3600
+    again = ThrottledMetadata()
+    discover(make_client(again), cache=cache, now=next_run + timedelta(hours=5))
+    assert again.count("GetCapabilities") == 0
+    now[0] += 6 * 3600
+    discover(make_client(FakeWcs()), cache=cache)
+    assert cache.should_ask() is False  # refreshed by the successful call
 
 
 def test_time_axis_failure_falls_back_to_defaults():
@@ -745,3 +771,14 @@ def test_download_run_aborts_when_the_quota_is_exhausted(tmp_path):
     assert "429" in rep.aborted
     assert wcs.count("GetCoverage") == 0
     assert len(rep.reports) == 1  # stopped after the first member
+
+
+def test_metadata_retry_settings_from_env(monkeypatch):
+    assert arome_pe.metadata_retry_settings({}) == (15, 32.0)
+    env = {"AROME_PE_METADATA_TRIES": "40", "AROME_PE_METADATA_MAX_WAIT": "8"}
+    assert arome_pe.metadata_retry_settings(env) == (40, 8.0)
+    monkeypatch.setenv("AROME_PE_METADATA_TRIES", "2")
+    wcs = ThrottledMetadata()
+    with pytest.raises(arome_pe.WcsError, match="still throttled"):
+        discover(make_client(wcs))
+    assert wcs.count("GetCapabilities") == 3
