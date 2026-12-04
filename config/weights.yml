@@ -1,19 +1,21 @@
 # Multi-model clusters: weights and parameters (see docs/clusters.md).
 # Changing this file changes the clusters: its fingerprint is part of the cache key.
 
-# One weight per model. Member weight = model weight / number of members used
-# (CLAUDE.md). A model missing here gets the default weight 1.0.
-models:
-  arome: 1.0
-  arpege: 1.0
-  ifs: 1.0
-  arome-pe: 1.0
-  pearp: 1.0
-  ifs-ens: 1.0
+# One weight per family: a deterministic model and its ensemble. In the
+# tubing, the deterministic run counts as one more member of its ensemble, so
+# member weight = family weight / members of the family in the window:
+# AROME family 1/26 (AROME + 25 AROME-PE), ARPEGE 1/36 (ARPEGE + 35 PEARP),
+# IFS 1/51 (IFS + 50 IFS-ENS, the IFS-ENS control being IFS itself).
+# A model in no family is a family of its own, weight 1.
+families:
+  arome: {weight: 1.0, models: [arome, arome-pe]}
+  arpege: {weight: 1.0, models: [arpege, pearp]}
+  ifs: {weight: 1.0, models: [ifs, ifs-ens]}
 
 # Extra factor on deterministic members when averaging a cluster (display
 # only: membership and probabilities are not affected). 1.0 = no boost.
-deterministic_boost: 1.0
+# Proposed 3.0: inside a cluster, AROME counts like 3 AROME-PE members.
+deterministic_boost: 3.0
 
 # Weight decay at the end of a model's range: factor 1 until `start` (share of
 # the model's last lead time reached by the end of the window), then linear

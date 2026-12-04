@@ -10,7 +10,13 @@ from pathlib import Path
 import yaml
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "config" / "weights.yml"
-DEFAULT_MODEL_WEIGHT = 1.0
+DEFAULT_FAMILY_WEIGHT = 1.0
+# A deterministic model and its ensemble form one family (same model, same physics).
+DEFAULT_FAMILIES: dict[str, tuple[float, tuple[str, ...]]] = {
+    "arome": (1.0, ("arome", "arome-pe")),
+    "arpege": (1.0, ("arpege", "pearp")),
+    "ifs": (1.0, ("ifs", "ifs-ens")),
+}
 TRANSFORMS = ("sqrt", "log1p", "none")
 
 
@@ -22,8 +28,11 @@ class DistanceVariable:
 
 @dataclass(frozen=True)
 class ClusterConfig:
-    model_weights: dict[str, float] = field(default_factory=dict)
-    deterministic_boost: float = 1.0
+    # family -> (weight, models)
+    families: dict[str, tuple[float, tuple[str, ...]]] = field(
+        default_factory=lambda: dict(DEFAULT_FAMILIES)
+    )
+    deterministic_boost: float = 3.0
     decay_start: float = 0.75
     decay_floor: float = 0.5
     step_hours: int = 3
@@ -69,6 +78,11 @@ class ClusterConfig:
         for name, v in self.variables.items():
             if v.weight < 0 or v.scale <= 0:
                 raise ValueError(f"distance variable {name}: weight >= 0 and scale > 0")
+        seen: set[str] = set()
+        for name, (weight, models) in self.families.items():
+            if weight < 0 or not models or seen & set(models):
+                raise ValueError(f"family {name}: weight >= 0, models listed once")
+            seen |= set(models)
         for name in ("central_std", "central_radius"):
             value = getattr(self, name)
             if value is not None and value <= 0:
@@ -100,8 +114,16 @@ class ClusterConfig:
             return replace(self, **none | {"central_radius": v})
         raise ValueError(f"unknown criterion {text!r} (fraction=, std=, radius=)")
 
-    def model_weight(self, model: str) -> float:
-        return float(self.model_weights.get(model, DEFAULT_MODEL_WEIGHT))
+    def family(self, model: str) -> str:
+        """Family of a model; a model in no family is a family of its own."""
+        for name, (_, models) in self.families.items():
+            if model in models:
+                return name
+        return model
+
+    def family_weight(self, family: str) -> float:
+        entry = self.families.get(family)
+        return DEFAULT_FAMILY_WEIGHT if entry is None else float(entry[0])
 
     def range_factor(self, share: float) -> float:
         """Weight factor when the window ends at ``share`` of the model's range."""
@@ -113,7 +135,7 @@ class ClusterConfig:
 
 def _fingerprint(cfg: ClusterConfig) -> str:
     payload = {
-        "models": dict(sorted(cfg.model_weights.items())),
+        "families": {k: [w, sorted(m)] for k, (w, m) in sorted(cfg.families.items())},
         "boost": cfg.deterministic_boost,
         "decay": [cfg.decay_start, cfg.decay_floor],
         "step": cfg.step_hours,
@@ -146,8 +168,7 @@ def from_dict(data: dict) -> ClusterConfig:
     tubing = data.get("tubing") or {}
     hourly = data.get("hourly") or {}
     kwargs: dict = {
-        "model_weights": {k: float(v) for k, v in (data.get("models") or {}).items()},
-        "deterministic_boost": float(data.get("deterministic_boost", 1.0)),
+        "deterministic_boost": float(data.get("deterministic_boost", 3.0)),
         "decay_start": float(decay.get("start", 0.75)),
         "decay_floor": float(decay.get("floor", 0.5)),
         "step_hours": int(data.get("step_hours", 3)),
@@ -160,6 +181,11 @@ def from_dict(data: dict) -> ClusterConfig:
         "central_std": _opt_float(tubing.get("central_std")),
         "central_radius": _opt_float(tubing.get("central_radius")),
     }
+    if data.get("families"):
+        kwargs["families"] = {
+            name: (float(v.get("weight", 1.0)), tuple(v["models"]))
+            for name, v in data["families"].items()
+        }
     if distance.get("variables"):
         kwargs["variables"] = {
             name: DistanceVariable(float(v.get("weight", 1.0)), float(v["scale"]))

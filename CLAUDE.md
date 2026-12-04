@@ -28,8 +28,11 @@ Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
   d'un modèle (`tcc`…) : hors distance, sans imputation, moyennée par
   cluster sur les modèles qui l'ont. Humidité, pression, rafales :
   stockées mais hors distance.
-- Poids : un poids par modèle (config/weights.yml), poids par membre
-  = poids_modèle / nombre_de_membres, avec décroissance en fin de portée.
+- Poids : un poids par famille (déterministe + son ensemble,
+  config/weights.yml) ; dans le tubing, poids par membre = poids_famille /
+  membres de la famille (AROME 1/26, ARPEGE 1/36, IFS 1/51), avec
+  décroissance en fin de portée. Le poids renforcé des déterministes ne
+  joue que dans les moyennes de cluster (`deterministic_boost`).
 
 ## Conventions
 Code et commentaires en anglais, documentation en français.

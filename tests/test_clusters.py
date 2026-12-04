@@ -174,13 +174,17 @@ def test_tubing_rejects_bad_input():
 
 def test_config_file_loads_and_fingerprint_changes(tmp_path):
     cfg = config.load()
-    assert cfg.model_weight("pearp") == 1.0
+    assert cfg.family("pearp") == "arpege" and cfg.family("icon-eps") == "icon-eps"
+    assert cfg.family_weight("arpege") == 1.0 and cfg.deterministic_boost == 3.0
     assert cfg.duplicates["ifs-ens"] == (0, "ifs")
     assert cfg.variables["precip3h"].scale == 1.0
     p = tmp_path / "w.yml"
-    p.write_text("models: {pearp: 2.0}\ndeterministic_boost: 1.5\n")
+    p.write_text(
+        "families:\n  arpege: {weight: 2.0, models: [arpege, pearp]}\ndeterministic_boost: 1.5\n"
+    )
     other = config.load(p)
-    assert other.model_weight("pearp") == 2.0 and other.model_weight("ifs") == 1.0
+    assert other.family_weight("arpege") == 2.0 and other.family("ifs") == "ifs"
+    assert other.family_weight("ifs") == 1.0  # not listed: own family, weight 1
     assert other.fingerprint != cfg.fingerprint
 
 
@@ -238,10 +242,14 @@ def test_align_members_weights_duplicates_and_altitude():
     by_model = {m["model"]: m for m in a.models}
     # IFS-ENS member 0 is the IFS control forecast: dropped when IFS is used.
     assert by_model["ifs-ens"]["members"] == 50 and by_model["ifs-ens"]["dropped_members"] == [0]
-    assert by_model["ifs-ens"]["member_weight"] == pytest.approx(1 / 50)
-    assert by_model["ifs"]["member_weight"] == pytest.approx(1.0)
+    # Family weights: IFS counts as one more IFS-ENS member (1/51), the PEARP
+    # family has no ARPEGE here (1/35).
+    assert by_model["ifs-ens"]["member_weight"] == pytest.approx(1 / 51, abs=1e-5)
+    assert by_model["ifs"]["member_weight"] == pytest.approx(1 / 51, abs=1e-5)
+    assert by_model["ifs"]["family_members"] == 51
+    assert by_model["pearp"]["member_weight"] == pytest.approx(1 / 35, abs=1e-5)
     weights = sum(m.weight for m in a.members)
-    assert weights == pytest.approx(3.0)
+    assert weights == pytest.approx(2.0)
     # IFS-ENS orography 1000 m, target 500 m: +3.25 degC.
     first = next(i for i, m in enumerate(a.members) if m.model == "ifs-ens")
     assert a.fields["t2m"][first, 0] == pytest.approx(5.0 + 0.0065 * 500)
@@ -313,9 +321,8 @@ def test_cluster_point_two_scenarios_end_to_end():
 
 
 def test_variance_criterion_absorbs_light_members_of_another_mode():
-    # Known limit (docs/clusters.md): the deterministic run weighs 50 IFS-ENS
-    # members, so a few warm ensemble members hardly change the weighted
-    # variance and enter the central cluster, biasing its mean.
+    # Known limit (docs/clusters.md): adding a few warm members hardly changes
+    # the weighted variance, so they enter the central cluster and bias its mean.
     for criterion in ("fraction=0.5", "std=0.25"):
         cfg = config.ClusterConfig().with_criterion(criterion)
         body = cluster_point(
@@ -512,3 +519,25 @@ def test_cluster_hourly_series_weights_native_values_more():
     assert c["hourly"]["precipitation"]["values"] == pytest.approx([0.5] * 47)
     # The 3-hourly series of the tubing are unchanged.
     assert c["series"]["temperature"]["values"][0] == pytest.approx(7.0)
+
+
+def test_family_weights_effective_values():
+    """The weights shown in docs/clusters.md."""
+    cfg = config.ClusterConfig()
+    reads = [
+        _read("arome", [0], last=51),
+        _read("arome-pe", range(25), last=51),
+        _read("arpege", [0], last=102),
+        _read("pearp", range(35), last=102),
+        _read("ifs", [0], step=3, last=144),
+        _read("ifs-ens", range(51), step=3, last=144),
+    ]
+    a = align_members(reads, cfg, None, start=RUN + 3 * H, end=RUN + 36 * H)
+    w = {m["model"]: m["member_weight"] for m in a.models}
+    assert w["arome"] == w["arome-pe"] == pytest.approx(1 / 26, abs=1e-5)
+    assert w["arpege"] == w["pearp"] == pytest.approx(1 / 36, abs=1e-5)
+    assert w["ifs"] == w["ifs-ens"] == pytest.approx(1 / 51, abs=1e-5)
+    assert sum(m.weight for m in a.members) == pytest.approx(3.0)
+    # A family partly out of the window shares its weight among the rest.
+    b = align_members(reads, cfg, None, start=RUN + 54 * H, end=RUN + 66 * H)
+    assert {m["model"] for m in b.excluded} == {"arome", "arome-pe"}

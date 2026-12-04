@@ -259,8 +259,7 @@ def align_members(
         n = int(keep.sum())
         share = (grid[-1] - r.run) / (r.last_time - r.run)
         factor = config.range_factor(share)
-        weight = config.model_weight(r.model) * factor / n
-        if weight <= 0:
+        if config.family_weight(config.family(r.model)) * factor <= 0:
             excluded.append({"model": r.model, "reason": "weight 0"})
             continue
         s = {k: v[keep] for k, v in r.series.items()}
@@ -290,8 +289,9 @@ def align_members(
             for name, (values, native) in hourly.items():
                 h_parts.setdefault(name, []).append(values)
                 h_native.setdefault(name, []).append(native)
+        # Weight set below, once every member of the family is known.
         members += [
-            Member(r.model, m, weight, not r.ensemble)
+            Member(r.model, m, factor, not r.ensemble)
             for m, k in zip(r.members, keep, strict=True)
             if k
         ]
@@ -300,15 +300,15 @@ def align_members(
                 "model": r.model,
                 "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "ensemble": r.ensemble,
+                "family": config.family(r.model),
                 "members": n,
                 "dropped_members": dropped,
-                "model_weight": config.model_weight(r.model),
                 "range_factor": round(factor, 3),
-                "member_weight": round(weight, 5),
             }
         )
     if not members:
         raise ValueError("no model covers the window")
+    _family_weights(members, models, config)
     stacked = {k: np.concatenate(v, axis=0) for k, v in parts.items()}
     hourly = None
     if hours:
@@ -318,6 +318,27 @@ def align_members(
             {k: np.concatenate(v, axis=0) for k, v in h_native.items()},
         )
     return Aligned(grid, members, stacked, providers, models, excluded, hourly)
+
+
+def _family_weights(members: list[Member], models: list[dict], config: ClusterConfig) -> None:
+    """Member weight = family weight x range factor / members of the family in the window.
+
+    A deterministic run counts as one more member of its ensemble (AROME is
+    1/26 of the AROME family with the 25 AROME-PE members): in the tubing it
+    weighs like any member. ``deterministic_boost`` only applies to the means.
+    """
+    count: dict[str, int] = {}
+    for m in members:
+        f = config.family(m.model)
+        count[f] = count.get(f, 0) + 1
+    for m in members:
+        f = config.family(m.model)
+        m.weight = config.family_weight(f) * m.weight / count[f]
+    by_model = {m.model: m.weight for m in members}
+    for entry in models:
+        entry["family_weight"] = config.family_weight(entry["family"])
+        entry["family_members"] = count[entry["family"]]
+        entry["member_weight"] = round(by_model[entry["model"]], 5)
 
 
 def _hourly_fields(

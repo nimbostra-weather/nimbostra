@@ -22,10 +22,12 @@ cette tranche sert à choisir les paramètres et à mesurer le coût.
   modèles sur M »).
 - Modèles : AROME, ARPEGE, IFS (déterministes), AROME-PE, PEARP, IFS-ENS
   (ensembles). ICON plus tard.
-- Poids par modèle dans `config/weights.yml`, poids par membre = poids du
-  modèle / nombre de membres, décroissance en fin de portée.
-- Poids un peu plus fort pour les déterministes dans les **moyennes** de
-  cluster : paramètre `deterministic_boost` (1,0 par défaut, à régler).
+- Poids par **famille** (un déterministe et son ensemble) dans
+  `config/weights.yml` ; dans le tubing, un déterministe pèse comme un
+  membre de son ensemble (décision de Lionel, 2026-12-04), décroissance en
+  fin de portée.
+- Poids plus fort pour les déterministes dans les **moyennes** de cluster
+  seulement : paramètre `deterministic_boost` (3,0 proposé).
 
 ## Algorithme
 
@@ -141,24 +143,38 @@ pour tous (ex. lcc d'AROME-PE absente à +0 h).
 
 ### Pondération
 
-- Membre : `poids_modèle × facteur_portée / nombre_de_membres`.
+- **Familles** : AROME + AROME-PE, ARPEGE + PEARP, IFS + IFS-ENS, chacune de
+  poids 1 (`families`). Un modèle hors famille (ICON plus tard, tant qu'il
+  n'est pas déclaré) forme sa propre famille de poids 1.
+- Membre : `poids_famille × facteur_portée / membres de la famille dans la
+  fenêtre`. Le déterministe compte comme un membre de plus de son ensemble.
 - Facteur de portée : 1 tant que la fin de fenêtre est sous 75 % de la
   dernière échéance du modèle, puis baisse linéaire jusqu'à 0,5 à la
   dernière échéance (`range_decay`).
 - **Doublon IFS** : le membre 0 d'IFS-ENS est le contrôle IFS, c'est-à-dire
   la même prévision qu'IFS déterministe (à 0,25° au lieu de 0,1°). Il est
   retiré quand IFS est utilisé (`duplicates`).
-- `deterministic_boost` multiplie le poids des déterministes **dans les
-  moyennes de cluster seulement** ; l'appartenance et les probabilités n'en
-  dépendent pas.
+- `deterministic_boost` (3,0) multiplie le poids des déterministes **dans les
+  moyennes de cluster seulement** (séries 3 h et horaires) ; l'appartenance
+  et les probabilités n'en dépendent pas.
 
-**Point à trancher (franchise)** : avec la règle de CLAUDE.md et des poids
-de modèle égaux, un déterministe pèse déjà autant qu'un ensemble complet
-(AROME = 1, chaque membre d'AROME-PE = 1/25). Les trois déterministes font
-la moitié du poids total. Un `deterministic_boost` en plus les rendrait
-dominants dans les moyennes. Je propose de garder 1,0 tant que les mesures
-réelles ne montrent pas le contraire, ou de baisser le poids de modèle des
-déterministes.
+Poids effectifs dans le tubing, six modèles présents, sans décroissance
+(testé : `test_family_weights_effective_values`) :
+
+| Famille | Membres | Poids d'un membre | Poids de la famille |
+|---------|---------|-------------------|---------------------|
+| AROME | AROME + 25 AROME-PE = 26 | 1/26 ≈ 0,0385 | 1 |
+| ARPEGE | ARPEGE + 35 PEARP = 36 | 1/36 ≈ 0,0278 | 1 |
+| IFS | IFS + 50 IFS-ENS (contrôle retiré) = 51 | 1/51 ≈ 0,0196 | 1 |
+
+Si une partie d'une famille sort de la fenêtre (AROME-PE au-delà de +45/51 h),
+le poids de la famille se répartit sur les membres restants. Si toute une
+famille sort, les autres ne sont pas renormalisées (les probabilités sont
+des parts du poids présent).
+
+Dans une moyenne de cluster, avec le boost de 3, AROME compte comme trois
+membres d'AROME-PE. **Valeur proposée, à ajuster** : à 3, un déterministe
+seul dans un cluster de 10 membres de son ensemble y pèse 23 %.
 
 ### Tubing d'Atger
 
@@ -189,10 +205,11 @@ classification », ECMWF Newsletter 79, 1998, p. 7–13.
 écart-type) laissent entrer dans le cluster central quelques membres d'un
 second mode, car en rajouter un seul change peu la variance. Avec un
 ensemble bimodal 75/25 à poids égaux, 3 membres sur 10 du mode minoritaire
-entrent dans le cluster central. Avec les poids réels c'est pire : un
-membre IFS-ENS pèse 1/50 d'un déterministe, donc une poignée de membres
-« chauds » ne coûte presque rien en variance et biaise la moyenne du
-scénario principal (5,6 °C au lieu de 5,0 °C dans le test). Le critère de
+entrent dans le cluster central. Avec les poids par famille, dans le test
+bimodal à trois modèles (70 % à 5 °C, 30 % à 12 °C), le critère de 50 % de
+variance laisse 9 membres « chauds » dans le cluster central, dont la
+moyenne passe à 5,8 °C au lieu de 5,0 °C ; l'écart-type absolu de 0,25 en
+laisse 1 (5,1 °C) ; le rayon de 1 aucun. Le critère de
 rayon absolu n'a pas ce défaut. **Choix ouvert, à trancher sur données
 réelles** avec `python -m clusters.bench --criterion ...`.
 
