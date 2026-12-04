@@ -540,6 +540,10 @@ class WcsClient:
                     len(self._recent),
                 )
 
+    def seconds_to_next_minute(self) -> float:
+        """Wait until just after the next full minute, when the quotas are reset."""
+        return 60.0 - self._wall() % 60.0 + 0.5
+
     def fetch(self, req: CoverageRequest) -> bytes:
         """Return the GRIB bytes of one coverage, retrying 429, 5xx and network errors."""
         if req.model is not self.model:
@@ -576,7 +580,7 @@ class WcsClient:
                 # minute). So: no rate decrease, all workers wait for the next minute
                 # (or the announced time) and go on at full speed.
                 hint = parse_retry_after(resp)
-                wait = hint if hint is not None else 60.0 - self._wall() % 60.0 + 0.5
+                wait = hint if hint is not None else self.seconds_to_next_minute()
                 wait = min(max(wait, 1.0), self.retry.max_delay)
                 logger.warning(
                     "429 on %s, pausing all workers %.1fs (%s)",

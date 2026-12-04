@@ -517,9 +517,11 @@ def estimate(plan: RunPlan, rate_per_second: float, mb_per_field: float = 0.6) -
 
 
 # Metadata operations are throttled separately from GetCoverage (2026-11-27: 8
-# consecutive 429 on DescribeCoverage over 35 s while GetCoverage calls succeeded).
-# Hence a longer, progressive wait, and a disk cache so that they are rarely needed.
-METADATA_429_DELAYS = (10.0, 20.0, 40.0, 80.0, 120.0)
+# consecutive 429 on DescribeCoverage over 35 s while GetCoverage calls succeeded),
+# hence a disk cache so that they are rarely needed. The quotas are counted per
+# calendar minute (2026-12-02: a GetCapabilities at the start of a minute passes much
+# more often), so a 429 waits for the next minute, up to this many times.
+METADATA_429_TRIES = 5
 
 
 def get_xml(
@@ -527,13 +529,13 @@ def get_xml(
     operation: str,
     params: list[tuple[str, str]],
     member: int = 0,
-    delays_429: Sequence[float] = METADATA_429_DELAYS,
+    tries_429: int = METADATA_429_TRIES,
 ) -> str:
     """GetCapabilities / DescribeCoverage through the client's auth and rate limiter."""
     url = client.model.service_url(member, operation)
     refreshed = False
     throttled = 0
-    for attempt in range(client.retry.max_attempts + len(delays_429)):
+    for attempt in range(client.retry.max_attempts + tries_429):
         client.limiter.acquire()
         headers = client.auth.headers()
         try:
@@ -552,10 +554,10 @@ def get_xml(
             refreshed = True
             continue
         if resp.status_code == 429:
-            if throttled >= len(delays_429):
+            if throttled >= tries_429:
                 raise WcsError(f"{operation}: still throttled after {throttled + 1} attempts")
             hint = parse_retry_after(resp)
-            wait = max(delays_429[throttled], hint or 0.0)
+            wait = hint if hint is not None else client.seconds_to_next_minute()
             throttled += 1
             logger.warning("429 on %s, waiting %.0fs", operation, wait)
             client.limiter.pause(wait)
