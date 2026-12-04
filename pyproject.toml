@@ -8,7 +8,7 @@ dependencies = [
     "zarr>=3.0",
     "eccodes>=2.37",
     "fastapi>=0.115",
-    "uvicorn>=0.30",
+    "uvicorn>=0.55.0",
     "pyyaml>=6.0",
     # Pulled in by fastapi; 1.46.0 breaks fastapi 0.165.1 (get_logger signature).
     "opentelemetry-api<1.46",
