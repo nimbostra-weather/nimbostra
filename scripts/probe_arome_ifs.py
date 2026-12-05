@@ -3,20 +3,22 @@
 AROME-IFS is AROME initialised from and coupled to ECMWF IFS (instead of ARPEGE),
 published since 2026 at 0.025° through:
 - the API Paquets "PaquetAROMEIFS" (data.gouv dataservice "API Paquet AROME IFS",
-  100 req/min); the exact URL path is NOT documented publicly, so this script
-  tries a few candidates and reports which one answers;
+  100 req/min); paths from the portal swagger (2026-12-05): base
+  ``https://public-api.meteofrance.fr/previnum/DPPaquetAROMEIFS/v1``, model
+  ``AROMEIFS``, catalogue ``/models/AROMEIFS/grids[/{grid}/packages[/{package}]]``,
+  download ``.../packages/{package}/productAROIFS?referencetime=..&time=..&format=grib2``;
 - the WCS of the AROME API, coverage service ``MF-NWP-HIGHRES-AROMEIFS-0025-FRANCE-WCS``
   (from meteole 0.2.8, ``AromeIFSForecast``).
 
 What it prints (and saves under ``--out``):
-1. which Paquets base URL / model name answers, and the raw catalogue JSON;
+1. the grids and package names listed by the catalogue (raw JSON saved);
 2. the runs listed (reference times, insert times when given);
 3. for the latest run, the files listed per package (SP1..SP3, IP1..IP5, HP1..HP3);
 4. with ``--download``: the first SP1, SP2 and SP3 files (capped at ``--max-mb``)
    and a GRIB inventory (variables, levels, steps, units, grid);
 5. with ``--wcs``: one WCS GetCapabilities call, indicators and runs found.
 
-About 25 calls without ``--download``, well under the 100 req/min quota. It asks
+About 20 calls without ``--download``, well under the 100 req/min quota. It asks
 for ONE token with ``METEOFRANCE_APPLICATION_ID``: this invalidates the token
 held by the AROME/ARPEGE/AROME-PE timers, which renew theirs on the next 401.
 Run it outside an AROME-PE fetch if possible.
@@ -45,18 +47,9 @@ from ingest.dotenv import load_dotenv
 from ingest.meteofrance_wcs import ApplicationTokenAuth, WcsAuthError
 
 PREVINUM = "https://public-api.meteofrance.fr/previnum"
-GRID = "0.025"
-# (api, model) pairs tried in order; the first answering 200 on /packages/SP1 wins.
-CANDIDATES = [
-    ("DPPaquetAROMEIFS", "AROMEIFS"),
-    ("DPPaquetAROMEIFS", "AROME-IFS"),
-    ("DPPaquetAROMEIFS", "AROME_IFS"),
-    ("DPPaquetAROMEIFS", "AROME"),
-    ("DPPaquetAROME-IFS", "AROME-IFS"),
-    ("DPPaquetAROME", "AROMEIFS"),
-    ("DPPaquetAROME", "AROME-IFS"),
-]
-PRODUCTS = ["productARO", "productAROIFS", "productAROMEIFS"]
+GRID = "0.025"  # the swagger types it as a number; try "0.025" first
+API = f"{PREVINUM}/DPPaquetAROMEIFS/v1/models/AROMEIFS"
+PRODUCT = "productAROIFS"
 PACKAGES = ["SP1", "SP2", "SP3", "IP1", "IP2", "IP3", "IP4", "IP5", "HP1", "HP2", "HP3"]
 WCS_URL = (
     "https://public-api.meteofrance.fr/public/arome/1.0/wcs/"
@@ -136,23 +129,25 @@ def show(resp: httpx.Response, n: int = 300) -> str:
     return f"HTTP {resp.status_code} {resp.headers.get('content-type', '')} {resp.text[:n]!r}"
 
 
-def find_base(p: Probe) -> tuple[str, str] | None:
-    print("== 1. Paquets: looking for the AROME-IFS catalogue")
-    tried_roots = set()
-    for api, model in CANDIDATES:
-        root = f"{PREVINUM}/{api}/v1/models"
-        if root not in tried_roots:
-            tried_roots.add(root)
-            r = p.get(root)
-            print(f"  GET {root}\n    {show(r)}")
-            if r.status_code == 200:
-                p.save(f"models_{api}.json", r.text)
-        url = f"{PREVINUM}/{api}/v1/models/{model}/grids/{GRID}/packages/SP1"
+def find_base(p: Probe) -> str | None:
+    """Print the catalogue tree; return the base URL of the first grid that answers."""
+    print("== 1. Paquets catalogue")
+    for url, name in ((API, "model"), (f"{API}/grids", "grids")):
         r = p.get(url)
-        print(f"  GET {url}\n    {show(r)}")
+        print(f"  GET {url}\n    {show(r, 600)}")
         if r.status_code == 200:
-            p.save("catalogue_SP1.json", r.text)
-            return api, model
+            p.save(f"{name}.json", r.text)
+    for grid in (GRID, "0.03", "0025"):
+        base = f"{API}/grids/{grid}"
+        r = p.get(f"{base}/packages")
+        print(f"  GET {base}/packages\n    {show(r, 600)}")
+        if r.status_code == 200:
+            p.save("packages.json", r.text)
+            names = sorted(set(re.findall(r"packages/([A-Za-z0-9]+)", r.text)))
+            if names:
+                print(f"  packages listed: {' '.join(names)}")
+                PACKAGES[:] = names
+            return base
     return None
 
 
@@ -179,7 +174,7 @@ def list_runs(p: Probe, base: str) -> str | None:
     for e in items:
         ref = e.get("reference_time") or e.get("referencetime")
         if ref is None:
-            m = re.search(r"referencetime=([^&]+)", json.dumps(e))
+            m = re.search(r"referencetime=([^&\"]+)", json.dumps(e))
             ref = m.group(1) if m else None
         if ref:
             refs.append(ref)
@@ -220,21 +215,20 @@ def download(p: Probe, base: str, run: str, files: dict[str, list[str]], max_mb:
             continue
         label = files[pkg][0]
         path = p.out / f"{pkg}_{label}.grib2"
-        for product in PRODUCTS:
-            url = f"{base}/packages/{pkg}/{product}"
-            params = {"referencetime": run, "time": label, "format": "grib2"}
-            print(f"  GET {url} {params}")
-            r = p.get(
-                url,
-                params=params,
-                accept="application/octet-stream",
-                stream_to=path,
-                max_bytes=max_mb * 1_000_000,
-            )
-            if r.status_code in (200, 206):
-                print(f"    saved {path} ({path.stat().st_size / 1e6:.1f} MB)")
-                inventory(path)
-                break
+        url = f"{base}/packages/{pkg}/{PRODUCT}"
+        params = {"referencetime": run, "time": label, "format": "grib2"}
+        print(f"  GET {url} {params}")
+        r = p.get(
+            url,
+            params=params,
+            accept="application/octet-stream",
+            stream_to=path,
+            max_bytes=max_mb * 1_000_000,
+        )
+        if r.status_code in (200, 206):
+            print(f"    saved {path} ({path.stat().st_size / 1e6:.1f} MB)")
+            inventory(path)
+        else:
             print(f"    {show(r, 200)}")
 
 
@@ -344,15 +338,13 @@ def main() -> int:
     with httpx.Client(follow_redirects=True) as http:
         p = Probe(http, ApplicationTokenAuth(app_id, http), args.out)
         try:
-            found = find_base(p)
-            if found is None:
+            base = find_base(p)
+            if base is None:
                 print(
-                    "\nNo candidate answered 200: is the application subscribed to the "
-                    "'PaquetAROMEIFS' API on portail-api.meteofrance.fr? See the swagger there."
+                    "\nNo grid answered 200 (401/403: is the application subscribed to "
+                    "'PaquetAROMEIFS' on portail-api.meteofrance.fr?)"
                 )
             else:
-                api, model = found
-                base = f"{PREVINUM}/{api}/v1/models/{model}/grids/{GRID}"
                 print(f"\n  ==> base {base}")
                 run = list_runs(p, base)
                 if run:
