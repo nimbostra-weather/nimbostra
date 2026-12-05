@@ -61,6 +61,8 @@ logger = logging.getLogger(__name__)
 
 DETERMINISTIC_CHUNK = 1024
 ENSEMBLE_CHUNK = 64
+# 1-D arrays along ``cell`` (orog, edge_distance): 16 384 cells (64 KB) a chunk.
+STATIC_CHUNK = 16384
 EDGE_CAP_KM = 100.0
 EARTH_RADIUS_KM = 6371.0
 # Raster used to find the domain edge: 0.05° (~5.6 x 3.5 km) holds ~4 ICON-D2 cells.
@@ -455,7 +457,8 @@ def convert_run(
                     name,
                     shape=values.shape,
                     dtype="float32",
-                    chunks=(chunk,),
+                    # Not the data chunk: 64 cells would make ~3000 files per array.
+                    chunks=(min(STATIC_CHUNK, idx.size),),
                     fill_value=np.nan,
                     compressors=codec,
                     dimension_names=["cell"],

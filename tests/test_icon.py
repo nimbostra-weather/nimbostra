@@ -27,6 +27,7 @@ from ingest.dwd_icon import (
 )
 from ingest.icon_zarr import (
     ICON_D2_VARIABLES,
+    STATIC_CHUNK,
     IconProfile,
     convert_run,
     edge_distance_km,
@@ -560,6 +561,8 @@ def test_convert_eps_run_stacks_members(tmp_path):
     assert np.isnan(precip[:, 0]).all()
     np.testing.assert_allclose(precip[:, 1:][:, :, ok], 1.5, atol=1e-3)  # per step, both
     assert g["orog"].shape == (N,) and g["edge_distance"].shape == (N,)
+    # Statics are not chunked like the data: ~3000 files per array otherwise.
+    assert g["edge_distance"].chunks == (min(STATIC_CHUNK, N),)
 
 
 def test_eps_store_reads_every_member_at_a_point(tmp_path):

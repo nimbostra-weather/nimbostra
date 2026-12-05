@@ -20,8 +20,9 @@ TimeoutStartSec=90min
 Nice=10
 IOSchedulingClass=idle
 # One variable assembled at a time: 20 members x 49 lead times x the cropped cells
-# (~1 GB in float32), twice for the snow sum.
-MemoryMax=6G
+# (~0.75 GB in float32), twice for the snow sum, plus page cache: 6G was reached
+# on the first real run (2026-12-05).
+MemoryMax=8G
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
