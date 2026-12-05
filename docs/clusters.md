@@ -222,9 +222,13 @@ Poids effectifs dans le tubing, six modèles présents, sans décroissance
 
 | Famille | Membres | Poids d'un membre | Poids de la famille |
 |---------|---------|-------------------|---------------------|
-| AROME | AROME + 25 AROME-PE = 26 | 1/26 ≈ 0,0385 | 1 |
+| AROME | AROME + 25 AROME-PE = 26 (27 avec AROME-IFS) | 1/26 ≈ 0,0385 (1/27 ≈ 0,0370) | 1 |
 | ARPEGE | ARPEGE + 35 PEARP = 36 | 1/36 ≈ 0,0278 | 1 |
 | IFS | IFS + 50 IFS-ENS (contrôle retiré) = 51 | 1/51 ≈ 0,0196 | 1 |
+
+AROME-IFS (AROME initialisé et forcé par IFS, voir `docs/ingestion-arome-ifs.md`)
+entre dans la famille AROME comme second déterministe : poids d'un membre
+dans le tubing, `deterministic_boost` dans les moyennes comme AROME.
 
 Si une partie d'une famille sort de la fenêtre (AROME-PE au-delà de +45/51 h),
 le poids de la famille se répartit sur les membres restants. Si toute une
