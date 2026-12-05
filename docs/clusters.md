@@ -448,7 +448,8 @@ les paramètres, pas sur les commentaires du fichier) et fenêtre.
 
 Banc : `python -m clusters.bench` (depuis `src`, avec `DATA_DIR`). Il lit
 Annecy puis des points tirés au hasard sur la France, mesure la lecture
-de chaque modèle (première lecture, puis lectures répétées) et le calcul,
+groupée de tous les modèles (première lecture, puis lectures répétées),
+celle de chaque modèle seul et le calcul,
 et compare les critères du cluster central.
 
 ```bash
@@ -474,13 +475,23 @@ données sont sur le serveur), fichiers en cache disque :
   de 100 visiteurs par jour qui a déjà l'ETag et le cache HTTP. Je propose
   de reporter Redis tant que les mesures réelles restent sous ~0,5 s.
 - La moitié du temps de lecture initial était la liste des tableaux du
-  Zarr (une lecture de métadonnées par tableau), refaite à chaque requête.
-  Elle est maintenant mise en cache par run dans `clusters.engine`
-  (240 → 168 ms pour six modèles). Reste à faire dans `point.reader` :
-  garder aussi les coordonnées et les poignées de tableaux par run (~8 ms
-  par modèle) et lire les variables en parallèle avec l'API asynchrone de
-  zarr. Lire les modèles dans des threads n'apporte rien (mesuré : zarr
-  sérialise ses entrées-sorties sur une seule boucle).
+  Zarr (une lecture de métadonnées par tableau), refaite à chaque requête
+  (240 → 168 ms pour six modèles une fois mise en cache).
+- Lecture groupée (2026-12-05) : `point.reader` garde par run les axes et
+  les poignées de tableaux (`OpenRun`), et `read_models` lit les chunks de
+  tous les modèles en une seule passe asynchrone de zarr (`read_many`).
+  Mesuré sur les mêmes Zarr synthétiques (six modèles, 40 points, cache
+  disque chaud) : **118 → 63 ms** en médiane, 164 → 97 ms au p95. Lire les
+  modèles dans des threads Python n'apporte rien (zarr sérialise ses
+  entrées-sorties sur une seule boucle) ; les régler (`async.concurrency`,
+  `threading.max_workers`) non plus. Le reste est surtout la décompression
+  : un chunk d'ensemble contient tous les membres et toutes les échéances
+  (IFS-ENS : 51 × 85 × 8 × 8, ~1,1 Mo décompressé par variable et par
+  chunk), soit ~40 Mo décompressés par requête pour six modèles. Aller
+  plus bas demanderait des chunks plus petits ou le sharding zarr, donc
+  une réingestion : pas fait.
+- Le banc affiche la lecture groupée (`read all cold/warm`, comme la route)
+  et chaque modèle lu seul (`read <modèle> alone`).
 - Ces chiffres ne remplacent pas une mesure sur le serveur, disque froid
   compris (`sync; echo 3 > /proc/sys/vm/drop_caches` en root avant le banc
   pour une vraie première lecture).

@@ -18,10 +18,11 @@ No GRIB is read here: only Zarr chunks (deterministic: 1 x all lead times x
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,6 +30,7 @@ from typing import Literal
 
 import numpy as np
 import zarr
+from zarr.core.sync import sync as zarr_sync
 
 from point import derived
 
@@ -57,13 +59,52 @@ def _parse_run(value: str) -> datetime:
     return run.astimezone(UTC)
 
 
+@dataclass(frozen=True)
+class OpenRun:
+    """A published run opened once: ``surface`` group, axes and array handles.
+
+    Stores are replaced by rename, never modified in place, so the axes and the
+    array metadata read here stay valid as long as the run is published: each
+    point read then only fetches the data chunks.
+    """
+
+    group: zarr.Group
+    lats: np.ndarray
+    lons: np.ndarray
+    seconds: np.ndarray  # lead times, seconds after the run
+    members: list[int]
+    arrays: dict[str, zarr.Array]  # stored variables (axes excluded)
+    dims: dict[str, tuple[str, ...]]
+    units: dict[str, str]
+
+
+AXES = ("lat", "lon", "time", "member")
+
+
+def open_run(group: zarr.Group) -> OpenRun:
+    """Read the axes (one concurrent fetch) and the array metadata of a ``surface`` group."""
+    handles = dict(group.arrays())
+    lats, lons, seconds, members = fetch([(handles[a], (slice(None),)) for a in AXES])
+    arrays = {n: a for n, a in handles.items() if n not in AXES}
+    return OpenRun(
+        group,
+        np.asarray(lats),
+        np.asarray(lons),
+        np.asarray(seconds),
+        [int(m) for m in members],
+        arrays,
+        {n: tuple(a.metadata.dimension_names or ()) for n, a in arrays.items()},
+        {n: a.attrs.get("units", "") for n, a in arrays.items()},
+    )
+
+
 class RunStore:
     """Published runs of one model under ``root`` (e.g. ``$DATA_DIR/arome``)."""
 
     def __init__(self, root: Path, model: str, cache_size: int = 2) -> None:
         self.root = Path(root)
         self.model = model
-        self._cache: OrderedDict[str, zarr.Group] = OrderedDict()
+        self._cache: OrderedDict[str, OpenRun] = OrderedDict()
         self._cache_size = cache_size
         self._lock = threading.Lock()
 
@@ -75,8 +116,8 @@ class RunStore:
             raise NoRun(f"{self.model}: no published run ({p} missing)") from exc
         return _parse_run(payload["run"]), self.root / payload["path"]
 
-    def group(self, path: Path) -> zarr.Group:
-        """Open the ``surface`` group of a store, caching the most recent ones.
+    def open(self, path: Path) -> OpenRun:
+        """Open a store (``surface`` group, axes, array handles), caching the most recent ones.
 
         Stores are replaced by rename, never modified in place, so a cached
         handle stays valid until its directory is pruned; the key is the path,
@@ -84,18 +125,43 @@ class RunStore:
         """
         key = str(path)
         with self._lock:
-            g = self._cache.get(key)
-            if g is not None:
+            run = self._cache.get(key)
+            if run is not None:
                 self._cache.move_to_end(key)
-                return g
+                return run
         if not path.exists():
             raise NoRun(f"{self.model}: store {path} missing")
-        g = zarr.open_group(str(path), mode="r")["surface"]
+        run = open_run(zarr.open_group(str(path), mode="r")["surface"])
         with self._lock:
-            self._cache[key] = g
+            self._cache[key] = run
             while len(self._cache) > self._cache_size:
                 self._cache.popitem(last=False)
-        return g
+        return run
+
+    def group(self, path: Path) -> zarr.Group:
+        """The cached ``surface`` group of a store (see ``open``)."""
+        return self.open(path).group
+
+
+def _async(array: zarr.Array):
+    """The ``AsyncArray`` behind an array: public property since zarr 3.2."""
+    return array.async_array if hasattr(array, "async_array") else array._async_array
+
+
+def fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
+    """Read several (array, selection) at once: one pass of Zarr's event loop.
+
+    ``array[selection]`` costs a round trip to Zarr's I/O thread per call, and
+    the chunks are then read and decompressed one array after the other.
+    Gathered, the file reads and the decompressions of every array overlap.
+    """
+    if not items:
+        return []
+
+    async def gather() -> list:
+        return await asyncio.gather(*(_async(a).getitem(sel) for a, sel in items))
+
+    return [np.asarray(v) for v in zarr_sync(gather())]
 
 
 # --------------------------------------------------------------------------- interpolation
@@ -212,8 +278,111 @@ class PointData:
         }
 
 
+@dataclass
+class PointRequest:
+    """One read of ``read_many``: a run, a point and what to read (see ``read_raw``)."""
+
+    source: OpenRun | zarr.Group
+    model: str
+    run: datetime
+    lat: float
+    lon: float
+    method: Method = "bilinear"
+    variables: Iterable[str] | None = None
+    member: int | None = 0
+
+
+@dataclass
+class _Plan:
+    data: PointData
+    stencil: Stencil
+    names: list[str]  # variables to fetch, in the order of ``items``
+    items: list[tuple[zarr.Array, tuple]]
+
+
+def _plan(req: PointRequest) -> _Plan:
+    """Stencil and chunk selections of one request; raises before any data read."""
+    src = req.source if isinstance(req.source, OpenRun) else open_run(req.source)
+    s = make_stencil(src.lats, src.lons, req.lat, req.lon, req.method)
+    times = [req.run + timedelta(seconds=int(x)) for x in src.seconds]
+    numbers = src.members
+    if req.member is None:
+        m_sel: slice | int = slice(None)
+    elif req.member in numbers:
+        m_sel = numbers.index(req.member)
+    else:
+        raise KeyError(f"unknown member {req.member} (members: {numbers[0]}..{numbers[-1]})")
+    wanted = set(req.variables) if req.variables is not None else None
+    if wanted is not None:
+        unknown = {
+            n
+            for n in wanted
+            if src.dims.get(n) not in (("lat", "lon"), ("member", "time", "lat", "lon"))
+        }
+        if unknown:
+            raise KeyError(f"unknown variables: {sorted(unknown)}")
+    data = PointData(
+        req.model, req.run, req.lat, req.lon, req.method, s.grid_lat, s.grid_lon, times
+    )
+    if req.member is None:
+        data.members = list(numbers)
+    plan = _Plan(data, s, [], [])
+    lat_sel, lon_sel = slice(s.i, s.i + 2), slice(s.j, s.j + 2)
+    for name, arr in src.arrays.items():
+        if wanted is not None and name not in wanted and name != "orog":
+            continue
+        dims = src.dims[name]
+        if dims == ("lat", "lon"):
+            sel: tuple = (lat_sel, lon_sel)
+        elif dims == ("member", "time", "lat", "lon"):
+            sel = (m_sel, slice(None), lat_sel, lon_sel)
+        else:
+            continue
+        plan.names.append(name)
+        plan.items.append((arr, sel))
+        data.units[name] = src.units[name]
+    return plan
+
+
+def _finish(plan: _Plan, blocks: list[np.ndarray]) -> PointData:
+    data, s = plan.data, plan.stencil
+    for name, block in zip(plan.names, blocks, strict=True):
+        value = apply_stencil(block, s)
+        if value.ndim == 0:
+            data.static[name] = float(value)
+        else:
+            data.series[name] = value.astype(np.float32)
+    return data
+
+
+def read_many(requests: Sequence[PointRequest]) -> list[PointData | Exception]:
+    """Several point reads with every chunk fetched in one concurrent pass.
+
+    A request that cannot be served (``OutOfDomain``, unknown member or
+    variable) gets its exception in the result, in place of its data; the
+    others are read. I/O errors on the data chunks propagate.
+    """
+    plans: list[_Plan | Exception] = []
+    for req in requests:
+        try:
+            plans.append(_plan(req))
+        except (OutOfDomain, KeyError) as exc:
+            plans.append(exc)
+    items = [it for p in plans if isinstance(p, _Plan) for it in p.items]
+    blocks = fetch(items)
+    out: list[PointData | Exception] = []
+    k = 0
+    for p in plans:
+        if isinstance(p, Exception):
+            out.append(p)
+            continue
+        out.append(_finish(p, blocks[k : k + len(p.items)]))
+        k += len(p.items)
+    return out
+
+
 def read_raw(
-    group: zarr.Group,
+    source: OpenRun | zarr.Group,
     model: str,
     run: datetime,
     lat: float,
@@ -225,46 +394,16 @@ def read_raw(
 ) -> PointData:
     """Interpolate the stored variables of one run at (lat, lon), without correction.
 
-    ``member`` is the member number to read (0: the deterministic run or an
-    ensemble's control), or None for every member: each series is then
-    (member, time) and ``members`` lists the numbers. An absent number raises
-    ``KeyError``.
+    ``source`` is a run opened by ``RunStore.open`` (axes and array handles
+    cached) or a bare ``surface`` group. ``member`` is the member number to read
+    (0: the deterministic run or an ensemble's control), or None for every
+    member: each series is then (member, time) and ``members`` lists the
+    numbers. An absent number or variable raises ``KeyError``.
     """
-    lats, lons = group["lat"][:], group["lon"][:]
-    s = make_stencil(lats, lons, lat, lon, method)
-    seconds = group["time"][:]
-    times = [run + timedelta(seconds=int(x)) for x in seconds]
-    wanted = set(variables) if variables is not None else None
-    numbers = [int(m) for m in group["member"][:]]
-    if member is None:
-        m_sel: slice | int = slice(None)
-    elif member in numbers:
-        m_sel = numbers.index(member)
-    else:
-        raise KeyError(f"unknown member {member} (members: {numbers[0]}..{numbers[-1]})")
-    data = PointData(model, run, lat, lon, method, s.grid_lat, s.grid_lon, times)
-    if member is None:
-        data.members = numbers
-    for name, arr in group.arrays():
-        if name in ("lat", "lon", "time", "member"):
-            continue
-        if wanted is not None and name not in wanted and name != "orog":
-            continue
-        dims = tuple(arr.metadata.dimension_names or ())
-        if dims == ("lat", "lon"):
-            value = apply_stencil(arr[s.i : s.i + 2, s.j : s.j + 2], s)
-            data.static[name] = float(value)
-        elif dims == ("member", "time", "lat", "lon"):
-            block = arr[m_sel, :, s.i : s.i + 2, s.j : s.j + 2]
-            data.series[name] = apply_stencil(block, s).astype(np.float32)
-        else:
-            continue
-        data.units[name] = arr.attrs.get("units", "")
-    if wanted is not None:
-        unknown = wanted - set(data.series) - set(data.static)
-        if unknown:
-            raise KeyError(f"unknown variables: {sorted(unknown)}")
-    return data
+    (result,) = read_many([PointRequest(source, model, run, lat, lon, method, variables, member)])
+    if isinstance(result, Exception):
+        raise result
+    return result
 
 
 ElevationSource = Callable[[float, float], float | None]

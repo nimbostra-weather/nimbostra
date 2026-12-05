@@ -14,10 +14,13 @@ from point import derived
 from point.reader import (
     NoRun,
     OutOfDomain,
+    PointRequest,
     RunStore,
     apply_stencil,
     derive,
+    fetch,
     make_stencil,
+    read_many,
     read_raw,
 )
 
@@ -168,6 +171,46 @@ def test_group_cache_follows_latest(tmp_path):
     make_store(tmp_path, later)
     run, p2 = store.latest()
     assert run == later and store.group(p2) is not g1
+
+
+def test_open_run_caches_axes_and_handles(tmp_path):
+    make_store(tmp_path)
+    store = RunStore(tmp_path, "arome")
+    _, path = store.latest()
+    opened = store.open(path)
+    assert store.open(path) is opened and store.group(path) is opened.group
+    assert opened.members == [0] and list(opened.seconds) == [0, 3600, 7200, 10800]
+    assert "lat" not in opened.arrays and opened.dims["orog"] == ("lat", "lon")
+    assert opened.units["t2m"] == "degC"
+    # Same values from the cached run as from the bare group.
+    a = read_raw(opened, "arome", RUN, 45.315, 6.3155)
+    b = read_raw(opened.group, "arome", RUN, 45.315, 6.3155)
+    assert set(a.series) == set(b.series) and a.static == b.static
+    for name in a.series:
+        np.testing.assert_array_equal(a.series[name], b.series[name])
+
+
+def test_read_many_keeps_order_and_reports_failures(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    make_store(tmp_path / "a")
+    make_store(tmp_path / "b", t2m=np.full((1, NT, LATS.size, LONS.size), 7.0))
+    sa, sb = RunStore(tmp_path / "a", "arome"), RunStore(tmp_path / "b", "arpege")
+    oa, ob = sa.open(sa.latest()[1]), sb.open(sb.latest()[1])
+    out = read_many(
+        [
+            PointRequest(oa, "arome", RUN, 45.2, 6.2, variables=["t2m"]),
+            PointRequest(ob, "arpege", RUN, 50.0, 6.2),  # outside the grid
+            PointRequest(ob, "arpege", RUN, 45.2, 6.2, variables=["t2m"], member=None),
+            PointRequest(oa, "arome", RUN, 45.2, 6.2, variables=["nope"]),
+        ]
+    )
+    assert isinstance(out[1], OutOfDomain) and isinstance(out[3], KeyError)
+    assert out[0].model == "arome" and out[0].series["t2m"][0] == pytest.approx(32.0)
+    assert out[2].members == [0] and out[2].series["t2m"].shape == (1, NT)
+    assert out[2].series["t2m"][0, 0] == pytest.approx(7.0)
+    assert out[0].static["orog"] == pytest.approx(1000.0)
+    assert fetch([]) == []
 
 
 # --------------------------------------------------------------------------- derive
