@@ -9,8 +9,11 @@ AROME (`$DATA_DIR/arome`) comme pour ARPEGE (`$DATA_DIR/arpege`) et IFS
 ## Étapes
 
 1. **Run à lire** : `RunStore` lit `$DATA_DIR/arome/latest.json` et garde
-   en cache les groupes Zarr ouverts (deux par défaut). Un nouveau run a un
-   nouveau chemin, donc le cache ne sert jamais un run périmé.
+   en cache les runs ouverts (deux par défaut) : `RunStore.open` renvoie un
+   `OpenRun` (groupe `surface`, axes lat/lon/time/member déjà lus, poignées
+   et unités des tableaux). Un nouveau run a un nouveau chemin, donc le
+   cache ne sert jamais un run périmé ; une requête ne lit plus que les
+   chunks de données.
 2. **Interpolation** (`read_raw`) : bilinéaire sur la grille native 0,01°
    (ou point le plus proche avec `method="nearest"`). Un coin manquant (NaN)
    est écarté et les poids des autres coins renormalisés ; si les coins
@@ -62,6 +65,16 @@ avec la même altitude cible (le MNT n'est interrogé qu'une fois).
 
 Mesuré en local sur un Zarr de 15 variables × 52 échéances, chunks 32 × 32 :
 18 ms en médiane et 24 ms au 95e centile par point, dérivés et JSON compris.
+
+Les chunks de toutes les variables sont lus en une seule passe de la boucle
+asynchrone de zarr (`point.reader.fetch`, `read_many`) : lire tableau par
+tableau coûte un aller-retour vers le fil d'entrées-sorties de zarr par
+tableau, et les lectures et décompressions s'enchaînent au lieu de se
+recouvrir. Les clusters lisent ainsi tous les modèles d'un coup
+(`clusters.engine.read_models`). `fetch` s'appuie sur `zarr.core.sync.sync`,
+la fonction interne qu'utilise `Array.__getitem__` : à revérifier lors d'une
+montée de version majeure de zarr (les tests de `test_point.py` la
+couvrent).
 
 ## MNT Copernicus GLO-90
 

@@ -28,7 +28,7 @@ from clusters import align
 from clusters.config import ClusterConfig
 from clusters.tubing import TubingResult, tubing
 from point import derived
-from point.reader import RunStore, read_raw
+from point.reader import PointData, PointRequest, RunStore, read_many
 
 # Stored variables the clusters read; each model has a subset.
 NEEDED = frozenset(
@@ -82,38 +82,31 @@ class ModelRead:
         return self.times[-1]
 
 
-# Array names per published store path: stores are never modified in place, so
-# the listing (a Zarr metadata read per array) is done once per run.
-_NAMES: dict[str, frozenset[str]] = {}
-
-
-def _array_names(path, group) -> frozenset[str]:
-    key = str(path)
-    names = _NAMES.get(key)
-    if names is None:
-        if len(_NAMES) > 64:
-            _NAMES.clear()
-        names = _NAMES[key] = frozenset(name for name, _ in group.arrays())
-    return names
-
-
-def read_model(store: RunStore, lat: float, lon: float) -> ModelRead:
-    t0 = time.perf_counter()
+def _request(store: RunStore, lat: float, lon: float) -> PointRequest:
     run, path = store.latest()
-    group = store.group(path)
-    available = _array_names(path, group)
-    raw = read_raw(
-        group, store.model, run, lat, lon, variables=sorted(NEEDED & available), member=None
-    )
+    opened = store.open(path)  # axes and array handles cached per run
+    names = sorted(NEEDED & opened.arrays.keys())
+    return PointRequest(opened, store.model, run, lat, lon, variables=names, member=None)
+
+
+def _model_read(raw: PointData, read_ms: float) -> ModelRead:
     return ModelRead(
-        store.model,
-        run,
+        raw.model,
+        raw.run,
         list(raw.members or [0]),
         raw.times,
         {k: np.asarray(v, dtype=float) for k, v in raw.series.items()},
         raw.static.get("orog"),
-        (time.perf_counter() - t0) * 1000,
+        read_ms,
     )
+
+
+def read_model(store: RunStore, lat: float, lon: float) -> ModelRead:
+    """One model alone (the bench's per-model timing); see ``read_models``."""
+    reads, errors = read_models({store.model: store}, lat, lon)
+    if errors:
+        raise errors[store.model]
+    return reads[0]
 
 
 def target_elevation(
@@ -883,18 +876,30 @@ def _window_step(
 
 def read_models(
     stores: Mapping[str, RunStore], lat: float, lon: float
-) -> tuple[list[ModelRead], dict[str, str]]:
+) -> tuple[list[ModelRead], dict[str, Exception]]:
     """Read every model; a model without run or outside its grid is reported, not fatal.
 
-    Sequential: reading the models in threads gave no gain (Zarr runs its I/O
-    on one event loop), see docs/clusters.md.
+    Every chunk of every model is fetched in one concurrent pass of Zarr's
+    event loop (``point.reader.read_many``): the file reads and decompressions
+    overlap. Python threads gave no gain, Zarr serialising them on its loop.
+    ``read_ms`` of each read is then the time of the whole pass.
     """
-    reads, errors = [], {}
+    t0 = time.perf_counter()
+    requests, names, errors = [], [], {}
     for name, store in stores.items():
         try:
-            reads.append(read_model(store, lat, lon))
-        except (LookupError, ValueError) as exc:  # NoRun, OutOfDomain
-            errors[name] = str(exc)
+            requests.append(_request(store, lat, lon))
+            names.append(name)
+        except (LookupError, ValueError) as exc:  # NoRun
+            errors[name] = exc
+    results = read_many(requests)
+    read_ms = (time.perf_counter() - t0) * 1000
+    reads = []
+    for name, res in zip(names, results, strict=True):
+        if isinstance(res, Exception):  # OutOfDomain
+            errors[name] = res
+        else:
+            reads.append(_model_read(res, read_ms))
     return reads, errors
 
 

@@ -7,7 +7,9 @@ From ``src``, with ``DATA_DIR`` in the environment or ``.env``::
         --points 30 --repeat 3 --window 0:48 --window 48:96
 
 For each point (Annecy, then random points over France), it reads every model
-(first read = cold, then ``--repeat`` warm reads), clusters each window and
+as the API route does, all models in one concurrent pass (first read = cold,
+then ``--repeat`` warm reads), then each model alone for its own time
+(``read <model> alone``), clusters each window and
 prints the timings (median, 95th percentile, max) and a composition summary:
 how many clusters, their probability and models. A cluster made of a single
 model is the sign that the distance separates models rather than scenarios.
@@ -27,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from clusters import config as cluster_config
-from clusters.engine import cluster_point, read_models
+from clusters.engine import cluster_point, read_model, read_models
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from point.reader import RunStore
@@ -110,8 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     points = [ANNECY] + [
         (rng.uniform(*FRANCE[:2]), rng.uniform(*FRANCE[2:])) for _ in range(args.points)
     ]
-    cold: dict[str, list[float]] = {m: [] for m in models}
-    warm: dict[str, list[float]] = {m: [] for m in models}
+    alone: dict[str, list[float]] = {m: [] for m in models}
     read_total_cold: list[float] = []
     read_total_warm: list[float] = []
     totals: list[float] = []
@@ -122,14 +123,12 @@ def main(argv: list[str] | None = None) -> int:
         t0 = time.perf_counter()
         reads, errors = read_models(stores, lat, lon)
         read_total_cold.append((time.perf_counter() - t0) * 1000)
-        for r in reads:
-            cold[r.model].append(r.read_ms)
         for _ in range(args.repeat):
             t0 = time.perf_counter()
             reads, errors = read_models(stores, lat, lon)
             read_total_warm.append((time.perf_counter() - t0) * 1000)
             for r in reads:
-                warm[r.model].append(r.read_ms)
+                alone[r.model].append(read_model(stores[r.model], lat, lon).read_ms)
         if errors and k == 0:
             for m, e in errors.items():
                 print(f"[{m}] {e}")
@@ -167,8 +166,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n=== timings (read = Zarr read and interpolation of every member) ===")
     for m in models:
-        print(_stats(f"read {m} cold", cold[m]))
-        print(_stats(f"read {m} warm", warm[m]))
+        print(_stats(f"read {m} alone", alone[m]))
     print(_stats("read all cold", read_total_cold))
     print(_stats("read all warm", read_total_warm))
     for name, values in steps.items():

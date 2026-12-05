@@ -44,7 +44,7 @@ from fastapi.responses import JSONResponse
 
 from clusters import config as cluster_config
 from clusters.config import ClusterConfig
-from clusters.engine import ModelRead, cluster_days, read_model
+from clusters.engine import cluster_days, read_models
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from ingest.health import (
@@ -242,7 +242,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = settings.store(model)
         try:
             run, path = store.latest()
-            return run, store.group(path)
+            return run, store.open(path)
         except NoRun as exc:
             raise HTTPException(503, f"aucun run disponible pour {model}") from exc
 
@@ -298,13 +298,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "ensemble": info.ensemble,
             }
             try:
-                run, group = open_latest(name)
+                run, opened = open_latest(name)
             except HTTPException:
                 entry["run"] = None
                 out.append(entry)
                 continue
-            lats, lons = group["lat"][:], group["lon"][:]
-            seconds = group["time"][:]
+            lats, lons = opened.lats, opened.lons
             entry.update(
                 {
                     "run": run.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -314,13 +313,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "lon_min": round(float(lons[0]), 4),
                         "lon_max": round(float(lons[-1]), 4),
                     },
-                    "lead_hours": [int(s) // 3600 for s in seconds],
-                    "members": [int(m) for m in group["member"][:]],
-                    "variables": {
-                        n: a.attrs.get("units", "")
-                        for n, a in group.arrays()
-                        if n not in ("lat", "lon", "time", "member")
-                    },
+                    "lead_hours": [int(s) // 3600 for s in opened.seconds],
+                    "members": list(opened.members),
+                    "variables": dict(opened.units),
                 }
             )
             runs.append(entry["run"])
@@ -342,14 +337,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         member: Member = None,
     ) -> Response:
         timer = Timer()
-        run, group = open_latest(model)
+        run, opened = open_latest(model)
         etag = _etag("raw", model, run, lat, lon, method, variables, member)
         if (hit := _not_modified(request, etag)) is not None:
             return hit
         wanted = [v for v in variables.split(",") if v] if variables else None
         try:
             data = read_raw(
-                group,
+                opened,
                 model,
                 run,
                 lat,
@@ -386,12 +381,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         member: Member = None,
     ) -> Response:
         timer = Timer()
-        run, group = open_latest(model)
+        run, opened = open_latest(model)
         etag = _etag("forecast", model, run, lat, lon, alt, member)
         if (hit := _not_modified(request, etag)) is not None:
             return hit
         try:
-            raw = read_raw(group, model, run, lat, lon, member=_member(model, member))
+            raw = read_raw(opened, model, run, lat, lon, member=_member(model, member))
         except OutOfDomain as exc:
             raise HTTPException(422, f"point hors du domaine de {model} : {exc}") from exc
         except KeyError as exc:
@@ -476,14 +471,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if (hit := _not_modified(request, etag)) is not None:
             return hit
-        reads: list[ModelRead] = []
-        for name in runs:
-            try:
-                reads.append(read_model(stores[name], lat, lon))
-            except OutOfDomain:
-                unavailable.append({"model": name, "reason": "point outside the model grid"})
-            except NoRun:  # run removed between latest() and the read
-                unavailable.append({"model": name, "reason": "no published run"})
+        reads, errors = read_models({m: stores[m] for m in runs}, lat, lon)
+        for name, exc in errors.items():
+            reason = (
+                "point outside the model grid"
+                if isinstance(exc, OutOfDomain)
+                else "no published run"  # run removed between latest() and the read
+            )
+            unavailable.append({"model": name, "reason": reason})
         timer.step("read")
         if not reads:
             if any(u["reason"].startswith("point outside") for u in unavailable):
