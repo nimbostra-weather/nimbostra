@@ -44,7 +44,7 @@ from fastapi.responses import JSONResponse
 
 from clusters import config as cluster_config
 from clusters.config import ClusterConfig
-from clusters.engine import ModelRead, cluster_point, read_model
+from clusters.engine import ModelRead, cluster_days, read_model
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from ingest.health import (
@@ -426,14 +426,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "(par défaut tous les modèles servis)"
             ),
         ] = None,
+        until_day: Annotated[
+            int | None,
+            Query(
+                ge=0,
+                le=7,
+                description="Dernier jour local calculé (0 = aujourd'hui, défaut "
+                "windows.until_day de config/weights.yml, 7)",
+            ),
+        ] = None,
     ) -> Response:
         """Weighted Atger tubing over every model at the point (docs/clusters.md).
 
-        Computed on demand from the latest run of each model, without Redis:
-        about 35 ms of reading and 35 ms of computing per point on the server.
-        Models without a run or whose grid misses the point are listed in
-        ``unavailable_models``; models whose run does not cover the window in
-        ``excluded_models``.
+        One tubing per window: J to J+1 with the hourly series, then one window
+        per local day up to ``until_day``. Computed on demand from the latest run
+        of each model, without Redis. Models without a run or whose grid misses
+        the point are listed in ``unavailable_models``; in each window, models
+        covering less than ``min_coverage`` of it in ``excluded_models``.
         """
         timer = Timer()
         cfg = settings.clusters
@@ -461,6 +470,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lon,
             alt,
             tz,
+            until_day,
             cfg.fingerprint,
             f"{_next_hour(now):%Y%m%dT%H}",
         )
@@ -480,15 +490,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(422, "point hors du domaine de tous les modèles demandés")
             raise HTTPException(503, "aucun run disponible pour les modèles demandés")
         try:
-            result = cluster_point(
-                reads, lat, lon, cfg, elevation=alt, dem=settings.dem, now=now, tz=tz
+            result = cluster_days(
+                reads,
+                lat,
+                lon,
+                cfg,
+                elevation=alt,
+                dem=settings.dem,
+                now=now,
+                tz=tz,
+                until_day=until_day,
             )
-        except ValueError as exc:  # no model covers the window, no common variable
+        except ValueError as exc:  # no model covers any window, no common variable
             raise HTTPException(503, f"clusters impossibles : {exc}") from exc
         timer.record(result.timing)
         body = result.body
         body["unavailable_models"] = unavailable
-        body["attribution"] = attribution(m["model"] for m in body["models"])
+        used = {m["model"] for w in body["windows"] for m in w.get("models", [])}
+        body["attribution"] = attribution(m for m in runs if m in used)
         return _cached(request, body, etag, timer)
 
     return app

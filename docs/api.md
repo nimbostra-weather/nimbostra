@@ -59,7 +59,7 @@ routes : les scénarios multi-modèles sont servis par `/v1/clusters/point`.
 }
 ```
 
-### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens]`
+### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7]`
 
 Clusters multi-modèles au point (tubing d'Atger pondéré, méthode et
 paramètres dans `docs/clusters.md`), calculés à la demande sur le dernier
@@ -73,35 +73,50 @@ calcul par point mesurés sur le serveur (banc du 2026-12-04).
   site les convertit. UTC par défaut ; fuseau inconnu : `422`.
 - `models` : sous-ensemble des modèles servis, séparés par des virgules (tous
   par défaut). Un modèle non servi renvoie `404`.
+- `until_day` (0 à 7) : dernier jour local calculé, 7 par défaut
+  (`windows.until_day`). `until_day=1` : la première fenêtre seule.
 
 Paramètres du calcul (fichier `config/weights.yml`, empreinte dans
-`config`) : un seul tubing au pas de 3 h sur tous les modèles, rayon absolu
+`config`) : **un tubing par fenêtre**, J-J+1 puis un par jour local jusqu'à
+J+7 ; dans chaque fenêtre, tous les modèles qui en couvrent au moins 75 %,
+au pas de 3 h (6 h quand seuls IFS/IFS-ENS au-delà de +144 h restent) ; rayon absolu
 2, poids de distance précipitations 3, nébulosité basse 2, t2m 1, vent
 (u, v) 0,5 ; tubes de moins de 5 % regroupés dans un cluster `others`.
 
 Réponse (listes colonnaires, alignées sur `times` ou `hourly.times`) :
 
-- `times` : grille de 3 h de la fenêtre (`window`), qui commence 3 h après
-  le run le plus récent ; `hourly.times` : heures pleines de l'heure de la
-  requête jusqu'à minuit fin de J+1 (dans `tz`) ;
-- `clusters` : `kind` (`central`, `tube`, `others`), `probability`,
-  `members` (numéros par modèle), `sourcing` (membres par modèle et par
-  échéance), `series` (moyennes pondérées au pas de 3 h), `hourly`
-  (séries horaires, `smoothed` : modèles lissés depuis le pas de 3 h, de
-  poids 0,5) ; `most_likely` est l'indice du scénario le plus probable
-  (jamais `others`) ;
-- `models` (poids de chaque modèle retenu), `excluded_models` (run qui ne
-  couvre pas la fenêtre), `unavailable_models` (pas de run publié, ou point
-  hors de la grille du modèle), `distance` (variables retenues ou écartées,
-  rayon, dispersion) ;
-- `attribution` : textes des fournisseurs des modèles **retenus** dans le
-  calcul ;
-- `timing` : `read_ms`, `align_ms`, `cluster_ms`, `summary_ms`, `total_ms`.
+- `hourly.times` : heures pleines de l'heure de la requête jusqu'à minuit
+  fin de J+1 (dans `tz`) ; seules les séries de la première fenêtre s'y
+  alignent ;
+- `windows` : une entrée par fenêtre, `days` (0 = J ; `[0, 1]` pour la
+  première), `dates` (dates locales), `window` (`start`, `end`,
+  `step_hours`), `times` (grille de la fenêtre ; la première commence 3 h
+  après le run le plus récent), puis :
+  - `clusters` : `kind` (`central`, `tube`, `others`), `probability`,
+    `members` (numéros par modèle), `sourcing` (membres par modèle et par
+    échéance), `series` (moyennes pondérées au pas de la fenêtre), `hourly`
+    (première fenêtre seulement ; `smoothed` : modèles lissés depuis le pas
+    de 3 h, de poids 0,5) ; `most_likely` est l'indice du scénario le plus
+    probable de la fenêtre (jamais `others`) ;
+  - `models` (poids et `coverage` de chaque modèle retenu),
+    `excluded_models` (`coverage` sous 75 %), `distance` (variables
+    retenues ou écartées, rayon, dispersion) ;
+  - une fenêtre qu'aucun modèle ne couvre a `error` et `excluded_models` à
+    la place ;
+- `unavailable_models` (pas de run publié, ou point hors de la grille du
+  modèle) ;
+- `attribution` : textes des fournisseurs des modèles **retenus** dans au
+  moins une fenêtre ;
+- `timing` : `read_ms`, `align_ms`, `cluster_ms`, `summary_ms` (sommés sur
+  les fenêtres), `total_ms`.
+
+Les clusters de deux fenêtres sont indépendants : le cluster le plus
+probable d'un jour n'est pas la suite de celui de la veille.
 
 Le schéma détaillé d'un cluster est dans `docs/clusters.md` (« Format de
 sortie et sourcing »). Erreurs propres à cette route : `422` si le point est
 hors de la grille de tous les modèles demandés, `503` si aucun run n'est
-publié ou si aucun modèle ne couvre la fenêtre (runs trop anciens).
+publié ou si aucune fenêtre n'a pu être calculée (runs trop anciens).
 
 ## Format de réponse (point)
 

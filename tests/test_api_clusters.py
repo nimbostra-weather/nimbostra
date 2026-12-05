@@ -39,20 +39,27 @@ def test_clusters_point(client):
     r = client.get("/v1/clusters/point", params={**PARAMS, "alt": 800})
     assert r.status_code == 200
     body = r.json()
-    assert body["members"] == 86
-    assert [m["model"] for m in body["models"]] == ["pearp", "ifs-ens"]
+    first = body["windows"][0]
+    assert first["days"] == [0, 1] and first["dates"] == ["2026-12-03", "2026-12-04"]
+    assert first["members"] == 86
+    assert [m["model"] for m in first["models"]] == ["pearp", "ifs-ens"]
     assert body["unavailable_models"] == [{"model": "arome", "reason": "no published run"}]
     assert body["elevation"] == {"target": 800.0, "source": "user"}
-    assert body["window"]["start"] == "2026-12-03T03:00:00Z"
+    assert first["window"]["start"] == "2026-12-03T03:00:00Z"
+    assert first["window"]["end"] == "2026-12-05T00:00:00Z"
+    # Runs up to +54 h: day J+2 (2026-12-05) is covered up to 06 UTC only.
+    assert [w["days"] for w in body["windows"]] == [[0, 1], [2], [3], [4], [5], [6], [7]]
+    assert "covers" in body["windows"][1]["excluded_models"][0]["reason"]
+    assert body["windows"][1]["error"] == "no model covers the window"
     # Hourly from the next full hour to midnight UTC at the end of tomorrow.
     hourly = body["hourly"]
     assert hourly["times"][0] == "2026-12-03T01:00:00Z"
     assert hourly["times"][-1] == "2026-12-05T00:00:00Z"
     assert hourly["timezone"] == "UTC"
-    total = sum(c["probability"] for c in body["clusters"])
+    total = sum(c["probability"] for c in first["clusters"])
     assert total == pytest.approx(1.0, abs=0.01)
-    best = body["clusters"][body["most_likely"]]
-    assert len(best["series"]["temperature"]["values"]) == len(body["times"])
+    best = first["clusters"][first["most_likely"]]
+    assert len(best["series"]["temperature"]["values"]) == len(first["times"])
     assert len(best["hourly"]["series"]["temperature"]["values"]) == len(hourly["times"])
     assert "ECMWF" in body["attribution"] and "Météo-France" in body["attribution"]
     assert set(body["timing"]) == {"read_ms", "align_ms", "cluster_ms", "summary_ms", "total_ms"}
@@ -71,8 +78,9 @@ def test_clusters_timezone_moves_the_hourly_limit(client):
 
 def test_clusters_model_selection(client):
     body = client.get("/v1/clusters/point", params={**PARAMS, "models": "pearp"}).json()
-    assert [m["model"] for m in body["models"]] == ["pearp"]
-    assert body["members"] == 35 and body["unavailable_models"] == []
+    first = body["windows"][0]
+    assert [m["model"] for m in first["models"]] == ["pearp"]
+    assert first["members"] == 35 and body["unavailable_models"] == []
     assert "ECMWF" not in body["attribution"]
     r = client.get("/v1/clusters/point", params={**PARAMS, "models": "pearp,icon"})
     assert r.status_code == 404
@@ -84,8 +92,8 @@ def test_clusters_errors(tmp_path):
     assert r.status_code == 422 and "hors du domaine" in r.json()["detail"]
     r = client.get("/v1/clusters/point", params={**PARAMS, "models": "arome"})
     assert r.status_code == 503
-    # Requested hours beyond every run: no model covers the window.
-    late, _ = _app(tmp_path / "late", now=RUN + 40 * H)
+    # Requested days beyond every run: no model covers 75 % of any window.
+    late, _ = _app(tmp_path / "late", now=RUN + 60 * H)
     r = late.get("/v1/clusters/point", params=PARAMS)
     assert r.status_code == 503 and "clusters impossibles" in r.json()["detail"]
 
@@ -110,3 +118,13 @@ def test_clusters_etag_follows_config(tmp_path):
     ea = a.get("/v1/clusters/point", params=PARAMS).headers["etag"]
     eb = b.get("/v1/clusters/point", params=PARAMS).headers["etag"]
     assert ea != eb
+
+
+def test_clusters_until_day(client):
+    body = client.get("/v1/clusters/point", params={**PARAMS, "until_day": 0}).json()
+    assert [w["days"] for w in body["windows"]] == [[0]]
+    # Midnight UTC at the end of today; the hourly series stops there too.
+    assert body["windows"][0]["window"]["end"] == "2026-12-04T00:00:00Z"
+    assert body["hourly"]["times"][-1] == "2026-12-05T00:00:00Z"
+    r = client.get("/v1/clusters/point", params={**PARAMS, "until_day": 8})
+    assert r.status_code == 422

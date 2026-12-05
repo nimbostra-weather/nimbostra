@@ -59,18 +59,57 @@ fenêtre `[début, fin]`.
 
 Pourquoi 3 h : c'est le pas le plus fin commun à tous (IFS et IFS-ENS sont
 tri-horaires jusqu'à +144 h, PEARP et ARPEGE après +48 h). Au-delà de
-+144 h, IFS passe à 6 h : il faudra une grille de 6 h pour J+6 et J+7.
++144 h, IFS et IFS-ENS passent à 6 h : les fenêtres concernées prennent une
+grille de 6 h (voir plus bas).
 
-**Fenêtre.** Début par défaut : le run le plus récent + 3 h ; fin : début +
-`window_hours` (48 h). Un modèle dont le run ne couvre pas toute la fenêtre
-est exclu de cette fenêtre (signalé dans `excluded_models`), un modèle dont
-le run commence après le début aussi. Conséquence : AROME (+51 h) et AROME-PE
-(+45/+51 h) ne participent qu'aux fenêtres courtes. **Choix ouvert** : une
-fenêtre par tranche d'échéance (par exemple 0–36 h avec les six modèles,
-36–96 h sans AROME, 96–144 h IFS seuls), et un clustering séparé par
-fenêtre. Les scénarios d'une fenêtre à l'autre ne se suivent pas (le
-cluster 1 de J+1 n'est pas celui de J+3) ; c'est inhérent au tubing par
-fenêtre.
+**Couverture d'une fenêtre** (décision de Lionel, 2026-12-05). Un modèle
+entre dans une fenêtre s'il en couvre au moins `windows.min_coverage`
+(75 %) des pas : un pas est couvert si le modèle a la valeur instantanée à
+cette heure et le cumul sur le pas qui s'y termine (pas précédent stocké, ou
+début du run). Chaque modèle retenu ou écarté donne sa `coverage`. Les pas
+qu'un membre n'a pas sortent de la distance **pour tous les membres** (même
+règle qu'avant pour les trous ponctuels) : la distance est une moyenne sur
+les pas communs, donc déjà remise à l'échelle de la longueur réellement
+comparée. Les moyennes de cluster, elles, utilisent à chaque pas les membres
+qui ont une valeur (`sourcing`). La décroissance de poids en fin de portée
+se calcule sur la dernière échéance couverte. Le membre 0 d'IFS-ENS n'est
+retiré que si IFS est retenu **dans la fenêtre** (IFS 06z/18z s'arrête à
++144 h).
+
+Avant ce changement, un modèle devait couvrir toute la fenêtre : AROME-PE
+09z (+51 h) était écarté d'une fenêtre de 48 h ouverte après un run AROME
+12z, pour 3 h manquantes.
+
+**Fenêtres par jour** (route API, `cluster_days`, décision de Lionel du
+2026-12-05). Un tubing par fenêtre :
+
+| Fenêtre | Début | Fin | Pas |
+|---------|-------|-----|-----|
+| J à J+1 (`first_until_day: 1`) | run le plus récent + 3 h | minuit local fin de J+1, étendu au pas de 3 h qui contient la dernière heure de la série horaire | 3 h |
+| J+2, J+3… jusqu'à J+`until_day` (7) | pas suivant la fin de la fenêtre précédente | minuit local fin du jour | le plus fin de `steps` (3, 6) qui admet les mêmes modèles que le plus grossier |
+
+Seule la première fenêtre porte les séries horaires. Avec les portées
+actuelles : J-J+1 les six modèles, J+2 sans AROME/AROME-PE (sauf s'ils
+couvrent 75 % du jour), J+4 et au-delà IFS/IFS-ENS seuls (ARPEGE/PEARP
+s'arrêtent à +102 h), J+6 souvent IFS-ENS seul au pas de 6 h. Une fenêtre
+qu'aucun modèle ne couvre figure dans la réponse avec `error` et
+`excluded_models` ; la route ne renvoie `503` que si aucune fenêtre n'a pu
+être calculée. Avec `tz=Europe/Paris`, le minuit local (23 h UTC en hiver)
+tombe entre deux heures de grille : le pas de 00 UTC (21-24 UTC) ouvre le
+jour suivant. Quand une fenêtre de 6 h suit une fenêtre de 3 h, son premier
+cumul (18-24 UTC) recouvre de 3 h le dernier de la précédente.
+
+**Défaut connu** : les clusters de deux fenêtres sont indépendants. Le
+scénario le plus probable de J+2 n'est pas la suite de celui de J-J+1, et
+les séries peuvent sauter à la frontière. Piste (non codée) : relier chaque
+cluster d'un jour à celui du jour suivant qui partage le plus de poids de
+membres (IFS-ENS est présent dans toutes les fenêtres). Le calcul échéance
+par échéance a été écarté (2026-12-05) : clusters bruités, scénario recousu
+de membres différents d'un pas à l'autre.
+
+`cluster_point` reste le calcul d'une seule fenêtre (`start`, `end`,
+`step`), utilisé par le banc ; sans `start`/`end`, fenêtre par défaut :
+run le plus récent + 3 h, durée `window_hours` (48 h).
 
 ### Service horaire sur J et J+1
 
@@ -256,11 +295,15 @@ Si tous les modèles du cluster ne les fournissent pas, la série porte
 
 ## Format de sortie et sourcing
 
-Le moteur (`cluster_point`) renvoie un dictionnaire prêt pour le JSON,
-servi tel quel par la route `GET /v1/clusters/point` (`docs/api.md`), qui
-ajoute `unavailable_models`, `attribution` et `timing`. Schéma, colonnaire
-comme les autres routes (les listes
-sont alignées sur `times` ou `hourly.times`, toutes les heures en UTC) :
+Le moteur (`cluster_point`) renvoie, pour une fenêtre, un dictionnaire prêt
+pour le JSON. La route `GET /v1/clusters/point` (`docs/api.md`) sert celui de
+`cluster_days` : `point`, `elevation`, `timezone`, `hourly` (heures de la
+série horaire), `config`, puis `windows`, une entrée par fenêtre avec `days`
+(0 = J), `dates` (locales) et le contenu ci-dessous sans `point`,
+`elevation`, `hourly` ni `config` ; la route ajoute `unavailable_models`,
+`attribution` et `timing`. Schéma d'une fenêtre, colonnaire comme les autres
+routes (les listes sont alignées sur `times` ou `hourly.times`, toutes les
+heures en UTC) :
 
 ```json
 {
@@ -269,7 +312,8 @@ sont alignées sur `times` ou `hourly.times`, toutes les heures en UTC) :
              "timezone": "UTC", "interpolated_weight": 0.5},
   "models": [{"model": "arome-pe", "family": "arome", "members": 25,
               "member_weight": 0.03846, "range_factor": 1.0, "...": "..."}],
-  "excluded_models": [{"model": "arome", "reason": "window outside the run's range"}],
+  "excluded_models": [{"model": "arome", "coverage": 0.125,
+                       "reason": "covers 12% of the window (< 75%)"}],
   "clusters": [{
     "kind": "central", "probability": 0.62, "size": 61,
     "by_model": {"arome-pe": 18, "ifs-ens": 35},
@@ -478,8 +522,10 @@ une nouvelle décision.
    revoir en situation perturbée.
 2. Nombre de clusters affichés : tubes < 5 % regroupés en « autres »
    (retenu 2026-12-04), seuil à ajuster à l'usage.
-3. Fenêtres : longueur, découpage par échéance, grille 6 h au-delà de 144 h.
-   Poids des valeurs lissées dans les séries horaires (`interpolated_weight`).
+3. Fenêtres : par jour local avec couverture ≥ 75 % et grille 6 h au-delà
+   de +144 h (retenu 2026-12-05) ; liaison des clusters d'un jour au
+   suivant à faire. Poids des valeurs lissées dans les séries horaires
+   (`interpolated_weight`).
 4. Échelles et poids des variables de distance ; transformation de la pluie.
 5. Poids des déterministes et `deterministic_boost`.
 6. Correction des biais de modèle si les clusters séparent les modèles.

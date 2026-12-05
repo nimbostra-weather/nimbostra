@@ -203,6 +203,29 @@ def _transform(values: np.ndarray, how: str) -> np.ndarray:
     return values
 
 
+def coverage(r: ModelRead, grid: list[datetime], step: int) -> float:
+    """Share of the grid times where the model has an instantaneous value and the
+    amount over the ``step`` hours ending there (the previous step stored, or the
+    run start)."""
+    if not grid:
+        return 0.0
+    times = set(r.times)
+    dt = timedelta(hours=step)
+    ok = sum(1 for g in grid if g in times and (g - dt in times or g - dt == r.run))
+    return ok / len(grid)
+
+
+def _excluded(r: ModelRead, cov: float, config: ClusterConfig) -> dict:
+    return {
+        "model": r.model,
+        "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "coverage": round(cov, 3),
+        "reason": "window outside the run's range"
+        if cov == 0
+        else f"covers {cov:.0%} of the window (< {config.min_coverage:.0%})",
+    }
+
+
 def align_members(
     reads: list[ModelRead],
     config: ClusterConfig,
@@ -212,20 +235,27 @@ def align_members(
     end: datetime | None = None,
     now: datetime | None = None,
     tz: str | None = None,
+    step: int | None = None,
+    hourly: bool = True,
 ) -> Aligned:
-    """Members of every model covering the window, on its 3-hourly grid.
+    """Members of every model covering the window, on its ``step``-hourly grid.
 
-    Also builds the hourly series from ``now`` (the request time; default: one
-    hour after the latest run) to the end of local day J+1 (``hourly_times``).
-    The default window lasts ``window_hours`` and at least covers those hours.
+    A model enters when it covers at least ``config.min_coverage`` of the grid
+    (``coverage``); its missing steps are NaN, and ``features`` keeps out of the
+    distance every step some member lacks.
+
+    With ``hourly``, also builds the hourly series from ``now`` (the request
+    time; default: one hour after the latest run) to the end of local day J+1
+    (``hourly_times``). The default window lasts ``window_hours`` and at least
+    covers those hours.
     """
-    step = config.step_hours
+    step = step or config.step_hours
     latest = max(r.run for r in reads)
     if start is None:
         start = latest + timedelta(hours=step)
     if now is None:
         now = latest + timedelta(hours=1)
-    hours = hourly_times(now, config, tz)
+    hours = hourly_times(now, config, tz) if hourly else []
     if end is None:
         end = start + timedelta(hours=config.window_hours)
         if hours:
@@ -233,7 +263,9 @@ def align_members(
     grid = align.time_grid(start, end, step)
     if not grid:
         raise ValueError("empty window")
-    used_models = {r.model for r in reads}
+    covered = {r.model: coverage(r, grid, step) for r in reads}
+    eps = 1e-9
+    used_models = {m for m, c in covered.items() if c >= config.min_coverage - eps}
     h_parts: dict[str, list[np.ndarray]] = {}
     h_native: dict[str, list[np.ndarray]] = {}
     members: list[Member] = []
@@ -241,14 +273,8 @@ def align_members(
     providers: dict[str, set[str]] = {}
     models, excluded = [], []
     for r in reads:
-        if r.last_time < grid[-1] or r.run > grid[0] - timedelta(hours=step):
-            excluded.append(
-                {
-                    "model": r.model,
-                    "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "reason": "window outside the run's range",
-                }
-            )
+        if r.model not in used_models:
+            excluded.append(_excluded(r, covered[r.model], config))
             continue
         keep = np.ones(len(r.members), dtype=bool)
         dropped = []
@@ -257,7 +283,7 @@ def align_members(
             keep[r.members.index(dup[0])] = False
             dropped.append(dup[0])
         n = int(keep.sum())
-        share = (grid[-1] - r.run) / (r.last_time - r.run)
+        share = (min(grid[-1], r.last_time) - r.run) / (r.last_time - r.run)
         factor = config.range_factor(share)
         if config.family_weight(config.family(r.model)) * factor <= 0:
             excluded.append({"model": r.model, "reason": "weight 0"})
@@ -285,7 +311,7 @@ def align_members(
                 providers.setdefault(name, set()).add(r.model)
             parts.setdefault(name, []).append(values)
         if hours:
-            hourly = _hourly_fields(s, t2m, r, hours, n, step)
+            hourly = _hourly_fields(s, t2m, r, hours, n, config.step_hours)
             for name, (values, native) in hourly.items():
                 h_parts.setdefault(name, []).append(values)
                 h_native.setdefault(name, []).append(native)
@@ -302,6 +328,7 @@ def align_members(
                 "ensemble": r.ensemble,
                 "family": config.family(r.model),
                 "members": n,
+                "coverage": round(covered[r.model], 3),
                 "dropped_members": dropped,
                 "range_factor": round(factor, 3),
             }
@@ -595,11 +622,16 @@ def cluster_point(
     end: datetime | None = None,
     now: datetime | None = None,
     tz: str | None = None,
+    step: int | None = None,
+    hourly: bool = True,
 ) -> ClusterResult:
+    """One window: tubing and cluster summaries (``cluster_days`` for the API)."""
     timing: dict[str, float] = {}
     t0 = time.perf_counter()
     target, source = target_elevation(reads, lat, lon, elevation=elevation, dem=dem)
-    a = align_members(reads, config, target, start=start, end=end, now=now, tz=tz)
+    a = align_members(
+        reads, config, target, start=start, end=end, now=now, tz=tz, step=step, hourly=hourly
+    )
     t1 = time.perf_counter()
     timing["align_ms"] = (t1 - t0) * 1000
     feats = features(a, config)
@@ -662,7 +694,7 @@ def cluster_point(
         "window": {
             "start": a.times[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end": a.times[-1].strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "step_hours": config.step_hours,
+            "step_hours": step or config.step_hours,
         },
         "times": [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in a.times],
         "hourly": None
@@ -690,6 +722,163 @@ def cluster_point(
         "config": config.fingerprint,
     }
     return ClusterResult(body, tb, timing, a, target)
+
+
+def _midnight_after(now: datetime, days: int, zone: ZoneInfo) -> datetime:
+    """Midnight (UTC) at the end of local day J + ``days``, J the local date of ``now``."""
+    day = now.astimezone(zone).date() + timedelta(days=days + 1)
+    return datetime.combine(day, datetime.min.time(), zone).astimezone(UTC)
+
+
+@dataclass
+class DayWindow:
+    """One API window: local days ``days`` (0 = J), valid times after ``after``
+    (exclusive, None for the first window) up to ``end``."""
+
+    days: list[int]
+    after: datetime | None
+    end: datetime
+
+
+def day_windows(
+    now: datetime, config: ClusterConfig, tz: str | None = None, until_day: int | None = None
+) -> list[DayWindow]:
+    """The first window (J to J + ``first_until_day``), then one window per local day."""
+    zone = ZoneInfo(tz or config.timezone)
+    last = config.until_day if until_day is None else until_day
+    first = min(config.first_until_day, last)
+    out = [DayWindow(list(range(first + 1)), None, _midnight_after(now, first, zone))]
+    for d in range(first + 1, last + 1):
+        out.append(DayWindow([d], out[-1].end, _midnight_after(now, d, zone)))
+    return out
+
+
+@dataclass
+class DaysResult:
+    body: dict
+    windows: list[ClusterResult]
+    timing: dict[str, float] = field(default_factory=dict)
+
+
+_SHARED = ("point", "elevation", "hourly", "config")
+
+
+def cluster_days(
+    reads: list[ModelRead],
+    lat: float,
+    lon: float,
+    config: ClusterConfig,
+    *,
+    elevation: float | None = None,
+    dem: Callable[[float, float], float | None] | None = None,
+    now: datetime | None = None,
+    tz: str | None = None,
+    until_day: int | None = None,
+) -> DaysResult:
+    """Clusters per window (``day_windows``): one tubing each, with the models
+    covering at least ``min_coverage`` of the window.
+
+    The first window starts one step after the latest run, ends at midnight
+    (local) at the end of J + ``first_until_day`` and carries the hourly series;
+    it is stretched to the step that holds the last hourly value, and the next
+    window starts after its last time. A day window takes the finest of
+    ``window_steps`` admitting the same models as the coarsest. A window that
+    no model covers is listed with an ``error``; ``ValueError`` if none works.
+    """
+    latest = max(r.run for r in reads)
+    if now is None:
+        now = latest + timedelta(hours=1)
+    base = config.step_hours
+    results: list[ClusterResult] = []
+    windows: list[dict] = []
+    shared: dict = {}
+    timing: dict[str, float] = {}
+    previous_end: datetime | None = None
+    errors = []
+    zone = ZoneInfo(tz or config.timezone)
+    for w in day_windows(now, config, tz, until_day):
+        first = w.after is None
+        dates = [(now.astimezone(zone).date() + timedelta(days=d)).isoformat() for d in w.days]
+        entry: dict = {"days": w.days, "dates": dates}
+        if first:
+            start = latest + timedelta(hours=base)
+            end = w.end + timedelta(hours=base - 1)  # step holding the last hourly value
+            step = base
+        else:
+            after = max(w.after, previous_end or w.after)
+            start = after + timedelta(seconds=1)
+            end = w.end
+            step = _window_step(reads, config, start, end)
+        try:
+            res = cluster_point(
+                reads,
+                lat,
+                lon,
+                config,
+                elevation=elevation,
+                dem=dem,
+                start=start,
+                end=end,
+                now=now,
+                tz=tz,
+                step=step,
+                hourly=first,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+            grid = align.time_grid(start, end, step)
+            entry["window"] = {
+                "start": grid[0].strftime("%Y-%m-%dT%H:%M:%SZ") if grid else None,
+                "end": grid[-1].strftime("%Y-%m-%dT%H:%M:%SZ") if grid else None,
+                "step_hours": step,
+            }
+            entry["error"] = str(exc)
+            entry["excluded_models"] = [
+                _excluded(r, cov, config)
+                for r in reads
+                if (cov := coverage(r, grid, step)) < config.min_coverage - 1e-9
+            ]
+            windows.append(entry)
+            previous_end = grid[-1] if grid else end
+            continue
+        previous_end = res.aligned.times[-1]
+        results.append(res)
+        for k, v in res.timing.items():
+            timing[k] = timing.get(k, 0.0) + v
+        body = res.body
+        for k in _SHARED:
+            if k in body and (k not in shared or shared[k] is None):
+                shared[k] = body[k]
+        windows.append(entry | {k: v for k, v in body.items() if k not in _SHARED})
+    if not results:
+        raise ValueError(errors[0] if errors else "no window")
+    out = {
+        "point": shared["point"],
+        "elevation": shared["elevation"],
+        "timezone": tz or config.timezone,
+        "hourly": shared.get("hourly"),
+        "windows": windows,
+        "config": config.fingerprint,
+    }
+    return DaysResult(out, results, timing)
+
+
+def _window_step(
+    reads: list[ModelRead], config: ClusterConfig, start: datetime, end: datetime
+) -> int:
+    """Finest of ``window_steps`` admitting the same models as the coarsest."""
+    steps = sorted(set(config.window_steps) | {config.step_hours})
+    eps = 1e-9
+
+    def admitted(step: int) -> set[str]:
+        grid = align.time_grid(start, end, step)
+        return {r.model for r in reads if coverage(r, grid, step) >= config.min_coverage - eps}
+
+    coarse = admitted(steps[-1])
+    for step in steps[:-1]:
+        if admitted(step) >= coarse:
+            return step
+    return steps[-1]
 
 
 def read_models(
