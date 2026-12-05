@@ -50,7 +50,11 @@ class NoRun(LookupError):
 
 
 def _parse_run(value: str) -> datetime:
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    """Run time of a ``latest.json``, in UTC: ``...Z`` or ``...+00:00`` (``isoformat()``)."""
+    run = datetime.fromisoformat(value)
+    if run.tzinfo is None:
+        return run.replace(tzinfo=UTC)
+    return run.astimezone(UTC)
 
 
 class RunStore:

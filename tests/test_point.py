@@ -150,6 +150,14 @@ def test_no_run(tmp_path):
         RunStore(tmp_path, "arome").latest()
 
 
+def test_latest_accepts_isoformat_offset(tmp_path):
+    # AROME-PE wrote "2026-11-27T06:00:00+00:00" instead of "...Z".
+    path = make_store(tmp_path)
+    (tmp_path / "latest.json").write_text(json.dumps({"run": RUN.isoformat(), "path": path.name}))
+    run, p = RunStore(tmp_path, "arome-pe").latest()
+    assert run == RUN and run.tzinfo is not None and p == path
+
+
 def test_group_cache_follows_latest(tmp_path):
     make_store(tmp_path)
     store = RunStore(tmp_path, "arome", cache_size=1)

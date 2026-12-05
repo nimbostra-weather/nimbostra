@@ -92,6 +92,19 @@ class Freshness:
         )
 
 
+def parse_run_time(value: str) -> datetime:
+    """Parse the ``run`` of a ``latest.json``, in UTC.
+
+    Accepts ``2026-12-04T21:00:00Z`` (most models) as well as
+    ``2026-12-04T21:00:00+00:00`` (``isoformat()``, written by AROME-PE before
+    the format was aligned). A value without offset is taken as UTC.
+    """
+    run = datetime.fromisoformat(value)
+    if run.tzinfo is None:
+        return run.replace(tzinfo=UTC)
+    return run.astimezone(UTC)
+
+
 def check_freshness(
     model_root: Path,
     model: str = "arome",
@@ -103,10 +116,9 @@ def check_freshness(
     now = now or datetime.now(UTC)
     p = Path(model_root) / "latest.json"
     try:
-        run_text = json.loads(p.read_text())["run"]
-    except (FileNotFoundError, KeyError, ValueError):
+        run = parse_run_time(json.loads(p.read_text())["run"])
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
         return Freshness(model, None, None, max_age_hours)
-    run = datetime.strptime(run_text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     age = (now - run).total_seconds() / 3600
     return Freshness(model, run, age, max_age_hours)
 
