@@ -4,11 +4,12 @@
 # One weight per family: a deterministic model and its ensemble. In the
 # tubing, the deterministic run counts as one more member of its ensemble, so
 # member weight = family weight / members of the family in the window:
-# AROME family 1/26 (AROME + 25 AROME-PE), ARPEGE 1/36 (ARPEGE + 35 PEARP),
+# AROME family 1/26 (AROME + 25 AROME-PE; 1/27 with AROME-IFS, a second
+# deterministic AROME driven by IFS), ARPEGE 1/36 (ARPEGE + 35 PEARP),
 # IFS 1/51 (IFS + 50 IFS-ENS, the IFS-ENS control being IFS itself).
 # A model in no family is a family of its own, weight 1.
 families:
-  arome: {weight: 1.0, models: [arome, arome-pe]}
+  arome: {weight: 1.0, models: [arome, arome-pe, arome-ifs]}
   arpege: {weight: 1.0, models: [arpege, pearp]}
   ifs: {weight: 1.0, models: [ifs, ifs-ens]}
 

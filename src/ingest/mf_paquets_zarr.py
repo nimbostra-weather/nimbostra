@@ -87,6 +87,14 @@ class VarSpec:
     type_of_level: str | None = None
     level: int | None = None
     description: str = ""
+    # GRIB unit assumed when eccodes does not know the parameter (``units`` is
+    # "unknown"), e.g. the AROME-IFS total cloud cover (WMO 0/6/1, in %).
+    units_if_unknown: str | None = None
+
+    def grib_units(self, meta_units: str) -> str:
+        if self.units_if_unknown and meta_units in ("unknown", ""):
+            return self.units_if_unknown
+        return meta_units
 
     def matches(self, meta: MessageMeta) -> bool:
         if meta.short_name not in self.short_names:
@@ -187,6 +195,69 @@ ARPEGE_VARIABLES: tuple[VarSpec, ...] = (
     VarSpec("sp", ("sp",), "hPa", type_of_level="surface", description="surface pressure"),
     VarSpec("mslp", ("prmsl",), "hPa", description="mean sea level pressure"),
     VarSpec("orog", ("orog", "h", "z"), "m", "static", description="model orography"),
+)
+
+
+# AROME-IFS 0.025° SP1/SP2, names checked on the real files of 2026-12-05 12z
+# (scripts/probe_arome_ifs.py): AROME names, plus the total precipitation
+# ``tp``, the gust speed ``max_i10fg`` and the dewpoint. The total cloud cover
+# is WMO 0/6/1 (surface, from +1 h like lcc), unknown to eccodes 2.50: read as
+# ``d0c6n1`` with units "unknown", stored in %. The orography is ``h`` at +0 h
+# in SP2 (``t`` surface, ``max_2t``/``min_2t``, ``2sh``, ``blh`` are not kept).
+AROME_IFS_VARIABLES: tuple[VarSpec, ...] = (
+    VarSpec("t2m", ("2t",), "degC", "instant", "heightAboveGround", 2, "2 m temperature"),
+    VarSpec("r2", ("2r",), "%", "instant", "heightAboveGround", 2, "2 m relative humidity"),
+    VarSpec("d2m", ("2d",), "degC", "instant", "heightAboveGround", 2, "2 m dewpoint"),
+    VarSpec("u10", ("10u",), "m s-1", "instant", "heightAboveGround", 10, "10 m eastward wind"),
+    VarSpec("v10", ("10v",), "m s-1", "instant", "heightAboveGround", 10, "10 m northward wind"),
+    VarSpec(
+        "gust_u10",
+        ("10efg", "max_10efg"),
+        "m s-1",
+        "max",
+        "heightAboveGround",
+        10,
+        "10 m eastward gust component, max over the past step",
+    ),
+    VarSpec(
+        "gust_v10",
+        ("10nfg", "max_10nfg"),
+        "m s-1",
+        "max",
+        "heightAboveGround",
+        10,
+        "10 m northward gust component, max over the past step",
+    ),
+    VarSpec(
+        "gust10",
+        ("max_i10fg", "i10fg"),
+        "m s-1",
+        "max",
+        "heightAboveGround",
+        10,
+        "10 m gust speed, max over the past step",
+    ),
+    VarSpec("precip_total", ("tp",), "mm", "accum", description="total precipitation per step"),
+    VarSpec("rain", ("tirf",), "mm", "accum", description="liquid precipitation per step"),
+    VarSpec("snow", ("tsnowp",), "mm", "accum", description="snowfall (water equivalent) per step"),
+    VarSpec("graupel", ("tgrp",), "mm", "accum", description="graupel per step"),
+    VarSpec(
+        "tcc",
+        ("tcc", "d0c6n1"),
+        "%",
+        type_of_level="surface",
+        description="total cloud cover",
+        units_if_unknown="%",
+    ),
+    VarSpec("lcc", ("lcc",), "%", description="low cloud cover"),
+    VarSpec("mcc", ("mcc",), "%", description="medium cloud cover"),
+    VarSpec("hcc", ("hcc",), "%", description="high cloud cover"),
+    VarSpec("cape", ("CAPE_INS", "cape"), "J kg-1", description="convective available energy"),
+    VarSpec("sp", ("sp",), "hPa", type_of_level="surface", description="surface pressure"),
+    VarSpec("mslp", ("prmsl",), "hPa", description="mean sea level pressure"),
+    VarSpec(
+        "orog", ("orog", "h"), "m", "static", type_of_level="surface", description="model orography"
+    ),
 )
 
 
@@ -313,6 +384,8 @@ ENSEMBLE_CHUNK = 8
 PROFILES: dict[str, ConvertProfile] = {
     "arome": ConvertProfile(AROME_VARIABLES, STATIC_PACKAGES),
     "arpege": ConvertProfile(ARPEGE_VARIABLES),
+    # Deterministic, 1 member: 32 x 32 chunks like AROME. No static package.
+    "arome-ifs": ConvertProfile(AROME_IFS_VARIABLES, static_packages=frozenset()),
     "ifs": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS)),
     # Members 1-50 from the GRIB ``number`` key, the control (``number`` 0) and
     # the orography from the ``control`` package.
@@ -706,7 +779,8 @@ def _convert_spooled(
                 raise ValueError(
                     f"{spec.name}: units changed from {prev_units!r} to {meta.units!r}"
                 )
-            grib_units = accumulated_units(meta.units) if spec.kind == "accum" else meta.units
+            units = spec.grib_units(meta.units)
+            grib_units = accumulated_units(units) if spec.kind == "accum" else units
             values = convert_units(f.values.astype(np.float32, copy=False), grib_units, spec.units)
             if spec.kind == "static":
                 static[spec.name] = np.array(values, dtype=np.float32)  # own copy, small

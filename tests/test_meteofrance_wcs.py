@@ -229,11 +229,15 @@ def test_fetch_429_retry_after_pauses_then_succeeds():
     assert clock.now == pytest.approx(12.0)
 
 
-def test_fetch_429_without_hint_uses_floor():
+def test_fetch_429_without_hint_waits_for_the_next_minute():
+    # Without a hint the client waits until just after the next full minute
+    # (PR #35), at least 1 s. A fixed wall clock keeps the test deterministic:
+    # with the real clock it failed within 5 s of a minute boundary.
     responses = iter([httpx.Response(429), httpx.Response(200, content=GRIB)])
     client, clock = make_client(lambda r: next(responses))
+    client._wall = lambda: 60.0 * 16_666_667 + 58.6  # 1.4 s before the next minute
     client.fetch(req())
-    assert clock.now >= RetryPolicy().min_429_delay
+    assert clock.now == pytest.approx(1.9, abs=0.05)
 
 
 def test_fetch_429_exhausts_retries():
