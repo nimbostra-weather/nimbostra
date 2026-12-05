@@ -1,4 +1,4 @@
-"""Download client for DWD open data ICON-D2 (native grid, "v1" feed), staged per parameter.
+"""Download client for DWD open data ICON-D2 and ICON-D2-EPS (native grid, "v1" feed).
 
 Facts this module relies on (reformatters issue #1007, open-meteo PR #2160, and
 probes run on the production server on 2026-12-05, see docs/ingestion-icon-d2.md):
@@ -15,8 +15,14 @@ probes run on the production server on 2026-12-05, see docs/ingestion-icon-d2.md
   is published over ~1 h starting ~+45 min, and kept ~24 h;
 - licence CC BY 4.0, attribution "Quelle: Deutscher Wetterdienst".
 
-A run is staged under ``<root>/<run tag>/<PARAM>/<HHH>H.grib2`` (one GRIB
-message per file) with an atomically written ``manifest.json`` listing the
+ICON-D2-EPS (members e/01..e/20, runs 00/06/12/18 kept, Lionel's choice of
+2026-12-05) has no CLAT/CLON (HTTP 404, probe of 2026-12-05): its grid is the
+ICON-D2 one (same ``uuidOfHGrid``), so the cell centres and the orography are
+read from the ICON-D2 run of the same time (``static_path``).
+
+A run is staged under ``<root>/<run tag>/<PARAM>/<HHH>H.grib2``, or
+``<PARAM>/e<NN>/<HHH>H.grib2`` for an ensemble member (one GRIB message per
+file) with an atomically written ``manifest.json`` listing the
 files per parameter, once all of them are there. ``ingest.icon_zarr`` converts
 it. Directory listings are not used: file names are fully predictable.
 """
@@ -43,8 +49,26 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://opendata.dwd.de/weather/nwp/v1/m"
 DEFAULT_TIMEOUT = httpx.Timeout(30.0, read=120.0)
+# A progress line in the log at most this often (an ensemble run takes ~20 min).
+PROGRESS_SECONDS = 60.0
 # Parameters read at lead time 0 only.
 GRID_PARAMS = ("CLAT", "CLON")
+
+
+@dataclass(frozen=True)
+class IconFile:
+    """One file of a run: a parameter at a lead time, for a member (0: none)."""
+
+    param: str
+    step: int
+    member: int = 0
+
+    @property
+    def label(self) -> str:
+        """Staged name, relative to the parameter directory, without ``.grib2``."""
+        if self.member:
+            return f"e{self.member:02d}/{step_label(self.step)}"
+        return step_label(self.step)
 
 
 @dataclass(frozen=True)
@@ -65,19 +89,37 @@ class IconModel:
     candidates: int = 4
     rate_per_second: float = 10.0
     workers: int = 4
+    # Ensemble members (``e/<NN>/`` in the URL); empty for a deterministic model.
+    members: tuple[int, ...] = ()
+    # Model segment of the URL of the static parameters, if not ``path``.
+    static_path: str | None = None
 
     def steps(self) -> list[int]:
         return list(range(self.max_lead_hours + 1))
 
     def files(self) -> list[tuple[str, int]]:
-        """Every (parameter, lead time) of a run, statics first."""
+        """Every (parameter, lead time) of a run, statics first (each member has them all)."""
         out = [(p, 0) for p in self.static_params]
         for p in self.params:
             out += [(p, s) for s in self.steps() if not (s == 0 and p in self.no_step_zero)]
         return out
 
-    def file_url(self, base: str, run: datetime, param: str, step: int) -> str:
-        return f"{base}/{self.path}/p/{param}/r/{run:%Y-%m-%dT%H}%3A00/s/PT{step:03d}H00M.grib2"
+    def entries(self) -> list[IconFile]:
+        """Every file of a run: statics once, then each parameter, lead time and member."""
+        out = [IconFile(p, 0) for p in self.static_params]
+        for p in self.params:
+            for s in self.steps():
+                if s == 0 and p in self.no_step_zero:
+                    continue
+                out += [IconFile(p, s, m) for m in self.members or (0,)]
+        return out
+
+    def file_url(self, base: str, run: datetime, param: str, step: int, member: int = 0) -> str:
+        path = self.path
+        if param in self.static_params and self.static_path:
+            path = self.static_path
+        e = f"e/{member:02d}/" if member else ""
+        return f"{base}/{path}/p/{param}/r/{run:%Y-%m-%dT%H}%3A00/{e}s/PT{step:03d}H00M.grib2"
 
 
 # Surface fields for the point reader and the clusters (CLAUDE.md list), names
@@ -109,7 +151,23 @@ ICON_D2 = IconModel(
     params=ICON_D2_PARAMS,
     no_step_zero=("VMAX_10M", "TOT_PREC", "SNOW_GSP", "SNOW_CON"),
 )
-MODELS = {m.name: m for m in (ICON_D2,)}
+# Ensemble: 20 members, runs 00/06/12/18 only, the same 15 parameters as
+# ICON-D2 (Lionel, 2026-12-05: high cloud shows cirrus veils): ~8.8 GB a run.
+ICON_D2_EPS_PARAMS = ICON_D2_PARAMS
+ICON_D2_EPS = IconModel(
+    name="icon-d2-eps",
+    path="icon-d2-eps",
+    grid="ICON-D2 R19B07 (grid 47, native triangles)",
+    params=ICON_D2_EPS_PARAMS,
+    no_step_zero=("VMAX_10M", "TOT_PREC", "SNOW_GSP", "SNOW_CON"),
+    run_hours=(0, 6, 12, 18),
+    candidates=3,
+    members=tuple(range(1, 21)),
+    static_path="icon-d2",
+    rate_per_second=15.0,
+    workers=8,
+)
+MODELS = {m.name: m for m in (ICON_D2, ICON_D2_EPS)}
 
 
 # --------------------------------------------------------------------------- errors
@@ -227,8 +285,9 @@ class IconClient:
         last lead time of each parameter (one HEAD each) tells a complete run.
         """
         last = self.model.steps()[-1]
+        member = self.model.members[-1] if self.model.members else 0
         for param in self.model.params:
-            url = self.model.file_url(self.base, run, param, last)
+            url = self.model.file_url(self.base, run, param, last, member)
             try:
                 self._request("HEAD", url, f"{format_run(run)} {param} +{last}h")
             except NotPublished:
@@ -250,9 +309,10 @@ class IconClient:
 
     # ----------------------------------------------------------------- download
 
-    def fetch_file(self, run: datetime, param: str, step: int, dest: Path) -> int:
-        what = f"{format_run(run)} {param} +{step}h"
-        data = self._request("GET", self.model.file_url(self.base, run, param, step), what).content
+    def fetch_file(self, run: datetime, param: str, step: int, dest: Path, member: int = 0) -> int:
+        what = f"{format_run(run)} {param} +{step}h" + (f" e{member:02d}" if member else "")
+        url = self.model.file_url(self.base, run, param, step, member)
+        data = self._request("GET", url, what).content
         check_message(data, what)
         _atomic_write(dest, data)
         return len(data)
@@ -266,29 +326,42 @@ class IconClient:
         report = DownloadReport(run=run)
         calls0, throttled0 = self.http_calls, self.throttled
         todo = []
-        for param, step in self.model.files():
-            dest = stage.path / param / f"{step_label(step)}.grib2"
+        for entry in self.model.entries():
+            dest = stage.path / entry.param / f"{entry.label}.grib2"
             if dest.exists():
                 report.skipped += 1
             else:
-                todo.append((param, step, dest))
+                todo.append((entry, dest))
 
-        def one(item: tuple[str, int, Path]) -> tuple[str, int, int | str]:
-            param, step, dest = item
+        def one(item: tuple[IconFile, Path]) -> tuple[IconFile, int | str]:
+            e, dest = item
             try:
-                return param, step, self.fetch_file(run, param, step, dest)
+                return e, self.fetch_file(run, e.param, e.step, dest, e.member)
             except IconError as exc:
-                return param, step, str(exc)
+                return e, str(exc)
 
+        started = last_log = time.monotonic()
         try:
             with ThreadPoolExecutor(self.workers) as pool:
-                for param, step, result in pool.map(one, todo):
+                for entry, result in pool.map(one, todo):
                     if isinstance(result, str):
-                        report.failed.append((param, step, result))
+                        report.failed.append((entry.param, entry.step, result))
                         logger.error("%s", result)
                     else:
                         report.fetched += 1
                         report.bytes_fetched += result
+                    if time.monotonic() - last_log >= PROGRESS_SECONDS:
+                        last_log = time.monotonic()
+                        logger.info(
+                            "%s %s: %d/%d files, %.2f GB, %d failed, %.0f s",
+                            self.model.name,
+                            format_run(run),
+                            report.fetched + len(report.failed),
+                            len(todo),
+                            report.bytes_fetched / 1e9,
+                            len(report.failed),
+                            last_log - started,
+                        )
         finally:
             report.http_calls = self.http_calls - calls0
             report.throttled = self.throttled - throttled0
@@ -311,7 +384,7 @@ class IconClient:
             if stage.is_complete():
                 logger.info("%s %s already staged", self.model.name, format_run(run))
                 return DownloadReport(
-                    run=run, skipped=len(self.model.files()), complete=True, newer_failed=failed
+                    run=run, skipped=len(self.model.entries()), complete=True, newer_failed=failed
                 )
             if not self.is_published(run):
                 continue
@@ -348,8 +421,8 @@ def candidate_runs(model: IconModel, now: datetime) -> list[datetime]:
 
 def write_manifest(stage: RunStage, model: IconModel) -> None:
     packages: dict[str, list[str]] = {}
-    for param, step in model.files():
-        packages.setdefault(param, []).append(step_label(step))
+    for entry in model.entries():
+        packages.setdefault(entry.param, []).append(entry.label)
     manifest = {
         "model": model.name,
         "grid": model.grid,
@@ -362,9 +435,10 @@ def write_manifest(stage: RunStage, model: IconModel) -> None:
 
 
 def estimate(model: IconModel) -> str:
-    files = model.files()
+    files = model.entries()
     steps = model.steps()
+    members = f", {len(model.members)} members" if model.members else ""
     return (
-        f"{len(steps)} lead times (+{steps[0]}..+{steps[-1]} h), {len(model.params)} parameters, "
-        f"{len(files)} files (~{len(files) * 0.6:.0f} MB at ~0.6 MB a file)"
+        f"{len(steps)} lead times (+{steps[0]}..+{steps[-1]} h), {len(model.params)} parameters"
+        f"{members}, {len(files)} files (~{len(files) * 0.6 / 1000:.1f} GB at ~0.6 MB a file)"
     )

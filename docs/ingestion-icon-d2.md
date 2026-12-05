@@ -1,4 +1,4 @@
-# Ingestion ICON-D2 (DWD open data, grille native)
+# Ingestion ICON-D2 et ICON-D2-EPS (DWD open data, grille native)
 
 ICON-D2 passe par `ingest.icon_fetch` (téléchargement fichier par fichier
 depuis le flux « v1 » du DWD) puis par `ingest.icon_convert` (Zarr sur la
@@ -123,3 +123,33 @@ python -m ingest.icon_convert convert --keep 2 # Zarr + latest.json
 `inventory` sert à vérifier, sur un vrai run, les unités lues par la
 conversion : une unité inattendue est une erreur, pas une conversion
 silencieuse.
+
+## ICON-D2-EPS (ensemble)
+
+Même chaîne avec `--model icon-d2-eps` (`ingest.icon_fetch`,
+`ingest.icon_convert`), unités `nimbostra-icon-d2-eps.service` et `.timer`.
+
+- 20 membres (`e/01` à `e/20` dans l'URL), pas de membre de contrôle : le
+  Zarr range les membres 1 à 20 (`member`), l'API les sert tous par défaut.
+- Runs 00/06/12/18 seulement (choix de Lionel, 2026-12-05), +48 h horaire.
+- `CLAT`/`CLON` n'existent pas dans le flux EPS (404, sonde du 2026-12-05) :
+  la grille est celle d'ICON-D2 (même `uuidOfHGrid`), donc `CLAT`, `CLON`
+  et `HSURF` sont pris dans le répertoire `icon-d2` du même run. La
+  conversion vérifie que chaque champ est bien sur cette grille.
+- Les mêmes 15 paramètres qu'ICON-D2, mêmes noms stockés et mêmes unités
+  (choix de Lionel, 2026-12-05 : `CLCH` sert notamment à signaler les voiles
+  nuageux).
+- Staging : `$RAW_DIR/icon-d2-eps/<run>/<PARAM>/e<NN>/<HHH>H.grib2`.
+- Zarr : (member, time, cell) avec des morceaux de 20 membres × toutes les
+  échéances × 64 cellules (~8 × 8 points comme les autres ensembles),
+  même recadrage, `orog` et `edge_distance` que ICON-D2.
+
+| | Par run |
+|---|---|
+| Fichiers | 3 + 20 × (15 × 49 − 4) = 14 623 |
+| Volume téléchargé | ~8,8 Go (~0,6 Mo par fichier, à mesurer) |
+| Débit | 8 téléchargements en parallèle, 15 requêtes/s au plus : ~16 min si la bande passante suit |
+| Zarr | à mesurer sur le premier run (estimation : 3 à 5 Go) |
+
+Le journal donne une ligne de progression par minute pendant le
+téléchargement.

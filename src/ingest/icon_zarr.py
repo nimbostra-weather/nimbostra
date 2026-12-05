@@ -1,13 +1,15 @@
-"""Convert one staged ICON-D2 run (``ingest.dwd_icon``) into Zarr, on its native grid.
+"""Convert one staged ICON-D2 or ICON-D2-EPS run (``ingest.dwd_icon``) into Zarr, native grid.
 
 Input: ``<raw>/<run tag>/<PARAM>/<HHH>H.grib2`` (one GRIB message per file, DWD
-parameter names) and ``manifest.json``. Fields are on the native triangular
+parameter names), ``<PARAM>/e<NN>/<HHH>H.grib2`` for ensemble member NN, and
+``manifest.json``. Fields are on the native triangular
 grid: one value per cell, no latitude/longitude axes. Messages are matched by
 their staged parameter name, not by the eccodes short name.
 
 Output: ``<out>/<run tag>.zarr`` with one group ``surface`` (Lionel's choice,
 2026-12-05: native grid kept, only cropped):
-- coordinates ``member`` (a single member 0), ``time`` (seconds since run),
+- coordinates ``member`` (0 for ICON-D2; 1..20 for ICON-D2-EPS, which has
+  no control run), ``time`` (seconds since run),
   ``cell`` (index of the cell in the DWD grid), and per cell ``lat``, ``lon``
   (degrees, from CLAT/CLON);
 - the cells kept are those whose centre is inside France + ~100 km, sorted
@@ -110,7 +112,21 @@ class IconProfile:
     attrs: dict[str, str] = field(default_factory=lambda: dict(ICON_ATTRS))
 
 
-PROFILES = {"icon-d2": IconProfile()}
+PROFILES = {
+    "icon-d2": IconProfile(),
+    # Same variables; those not downloaded for the ensemble are simply absent.
+    "icon-d2-eps": IconProfile(chunk_cells=ENSEMBLE_CHUNK),
+}
+
+
+def label_member(label: str) -> int:
+    """Member of a staged file label: ``e07/012H`` -> 7, ``012H`` -> 0."""
+    head, sep, _ = label.partition("/")
+    if not sep:
+        return 0
+    if not (head.startswith("e") and head[1:].isdigit()):
+        raise ValueError(f"unexpected staged label {label!r}")
+    return int(head[1:])
 
 
 # --------------------------------------------------------------------------- GRIB
@@ -334,7 +350,7 @@ def convert_run(
                 if spec.kind == "static":
                     static[spec.name] = values.astype(np.float32)
                 else:
-                    spool.add(spec.name, (0, f.meta.end_step), values)
+                    spool.add(spec.name, (label_member(label), f.meta.end_step), values)
                 n_fields += 1
         spool.finish()
 
@@ -357,8 +373,9 @@ def convert_run(
         )
         steps = np.array(sorted({h for _, h in keys}), dtype=np.int32)
         t_idx = {int(h): i for i, h in enumerate(steps)}
-        m_idx = {0: 0}
-        shape = (1, steps.size, idx.size)
+        members = np.array(sorted({m for m, _ in keys}), dtype=np.int16)
+        m_idx = {int(m): i for i, m in enumerate(members)}
+        shape = (members.size, steps.size, idx.size)
         edge = edge_distance_km(lat, lon, valid_full, idx)
 
         report = ConvertReport(
@@ -389,7 +406,7 @@ def convert_run(
             codec = ZstdCodec(level=ZSTD_LEVEL)
             chunk = min(profile.chunk_cells, idx.size)
             coords = [
-                ("member", np.zeros(1, dtype="int16"), ["member"], {}),
+                ("member", members, ["member"], {}),
                 ("time", steps.astype("int32") * 3600, ["time"], {"units": "seconds since run"}),
                 ("cell", idx.astype("int32"), ["cell"], {"description": "index in the DWD grid"}),
                 ("lat", lat[idx], ["cell"], {"units": "degrees_north"}),
@@ -410,7 +427,8 @@ def convert_run(
                 for part in parts:
                     spool.drop(part)
                 if spec.kind == "accum":
-                    data[0] = per_step(data[0], steps)
+                    for k in range(data.shape[0]):
+                        data[k] = per_step(data[k], steps)
                 elif spec.kind == "max" and 0 in t_idx:
                     data[:, t_idx[0]] = np.nan
                 expected = [int(h) for h in steps if not (spec.kind in ("accum", "max") and h == 0)]

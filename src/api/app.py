@@ -8,18 +8,19 @@ Routes:
 - ``GET /v1/clusters/point``: multi-model clusters at a point (weighted Atger
   tubing over every served model, docs/clusters.md), computed on demand.
 
-Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``): both point routes return every member
+Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``, ``icon-d2-eps`` with members
+1 to 20, no control): both point routes return every member
 (``members`` and one list of values per member) unless ``member=`` picks one;
 a deterministic model has the single member 0.
 
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
 (comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``,
-``icon-d2``).
+``icon-d2``, ``icon-d2-eps``).
 Every response names its data sources in ``attribution``: the CC BY 4.0
 terms of ECMWF (IFS) and DWD (ICON) require it.
 
-ICON-D2 covers only part of France (north, east, centre) up to +48 h: a point
+ICON-D2 and ICON-D2-EPS cover only part of France (north, east, centre) up to +48 h: a point
 outside its domain or less than 20 km from its edge is refused (422 on the
 point routes, ``unavailable_models`` in the clusters). Endpoints are plain ``def``: FastAPI runs them in its
 thread pool, which suits the blocking Zarr reads.
@@ -129,6 +130,9 @@ KNOWN_MODELS = {
     "arome-ifs": ModelInfo("arome-ifs", "AROME-IFS (Météo-France)", "0.025°"),
     "pearp": ModelInfo("pearp", "PEARP (Météo-France)", "0.1°", ensemble=True),
     "icon-d2": ModelInfo("icon-d2", "ICON-D2 (DWD)", "2.2 km", provider="dwd"),
+    "icon-d2-eps": ModelInfo(
+        "icon-d2-eps", "ICON-D2-EPS (DWD)", "2.2 km", provider="dwd", ensemble=True
+    ),
 }
 
 
@@ -410,7 +414,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             str,
             Query(
                 description="Modèle : arome, arpege, ifs, icon-d2, ou un ensemble "
-                "(ifs-ens, arome-pe, pearp)"
+                "(ifs-ens, arome-pe, pearp, icon-d2-eps)"
             ),
         ] = "arome",
         member: Member = None,

@@ -1,7 +1,8 @@
-"""Command line entry point: stage the latest published DWD ICON-D2 run (v1 feed).
+"""Command line entry point: stage the latest published DWD ICON-D2 or ICON-D2-EPS run (v1 feed).
 
 Usage (from ``src``):
   python -m ingest.icon_fetch plan             # read-only: latest published run and its cost
+  python -m ingest.icon_fetch plan --model icon-d2-eps   # the ensemble (~7 GB a run)
   python -m ingest.icon_fetch fetch            # download it (no-op if already staged)
   python -m ingest.icon_fetch fetch --keep 2   # then keep only the 2 latest staged runs
 

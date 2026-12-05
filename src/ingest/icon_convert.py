@@ -1,9 +1,10 @@
-"""Command line entry point: convert the latest staged ICON-D2 run into Zarr.
+"""Command line entry point: convert the latest staged ICON-D2 or ICON-D2-EPS run into Zarr.
 
 Usage (from ``src``):
   python -m ingest.icon_convert inventory        # GRIB keys and units of the latest staged run
   python -m ingest.icon_convert convert          # latest staged run without a store
   python -m ingest.icon_convert convert --keep 2 # then keep only the 2 latest stores
+  python -m ingest.icon_convert convert --model icon-d2-eps --keep 2
 
 Exit status: 0 converted or nothing new, 1 failure.
 """

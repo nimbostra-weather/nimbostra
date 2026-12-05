@@ -12,7 +12,7 @@ families:
   arome: {weight: 1.0, models: [arome, arome-pe, arome-ifs]}
   arpege: {weight: 1.0, models: [arpege, pearp]}
   ifs: {weight: 1.0, models: [ifs, ifs-ens]}
-  # ICON-D2 (+ ICON-D2-EPS, 20 members, to come): +48 h and part of France only;
+  # ICON-D2 + ICON-D2-EPS (20 members, 1/21 each): +48 h and part of France only;
   # outside its domain the family is simply absent from the tubing.
   icon: {weight: 1.0, models: [icon-d2, icon-d2-eps]}
 

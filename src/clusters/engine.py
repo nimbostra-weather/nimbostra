@@ -49,7 +49,16 @@ NEEDED = frozenset(
     }
 )
 # Finest grid first: its orography is the target when no DEM nor altitude is given.
-RESOLUTION_ORDER = ("arome", "arome-pe", "arpege", "pearp", "ifs", "ifs-ens")
+RESOLUTION_ORDER = (
+    "arome",
+    "arome-pe",
+    "icon-d2",
+    "icon-d2-eps",
+    "arpege",
+    "pearp",
+    "ifs",
+    "ifs-ens",
+)
 DISPLAY_UNITS = {
     "temperature": "degC",
     "precipitation": "mm",
