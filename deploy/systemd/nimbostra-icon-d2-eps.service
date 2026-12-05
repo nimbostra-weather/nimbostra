@@ -1,0 +1,32 @@
+# Download the latest complete DWD ICON-D2-EPS run (20 members, runs 00/06/12/18), then convert it.
+# Both steps are no-ops when nothing new is published. No credentials needed.
+# ~14 600 files and ~8.8 GB a run; cell centres and orography come from ICON-D2.
+# Paths and user are defaults: adapt them (see docs/exploitation.md).
+[Unit]
+Description=Nimbostra: ICON-D2-EPS ingestion (DWD open data -> Zarr)
+Wants=network-online.target
+After=network-online.target
+OnFailure=nimbostra-alert@%n.service
+
+[Service]
+Type=oneshot
+User=nimbostra
+Group=nimbostra
+WorkingDirectory=/opt/nimbostra/src
+EnvironmentFile=/opt/nimbostra/.env
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.icon_fetch fetch --model icon-d2-eps --keep 1
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.icon_convert convert --model icon-d2-eps --keep 2
+TimeoutStartSec=90min
+Nice=10
+IOSchedulingClass=idle
+# One variable assembled at a time: 20 members x 49 lead times x the cropped cells
+# (~1 GB in float32), twice for the snow sum.
+MemoryMax=6G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data/raw /data/zarr
+
+[Install]
+WantedBy=multi-user.target

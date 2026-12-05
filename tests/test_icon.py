@@ -17,9 +17,12 @@ from ingest import icon_convert
 from ingest.dwd_icon import (
     BASE_URL,
     ICON_D2,
+    ICON_D2_EPS,
     IconClient,
+    IconFile,
     IconModel,
     candidate_runs,
+    estimate,
     step_label,
 )
 from ingest.icon_zarr import (
@@ -27,6 +30,7 @@ from ingest.icon_zarr import (
     IconProfile,
     convert_run,
     edge_distance_km,
+    label_member,
     morton_order,
     select_cells,
     to_degrees,
@@ -34,6 +38,7 @@ from ingest.icon_zarr import (
 from ingest.meteofrance_paquets import RunStage
 from ingest.meteofrance_wcs import BBox, RateLimiter, RetryPolicy
 from ingest.mf_paquets_zarr import end_step_hours
+from point.reader import read_raw
 
 RUN = datetime(2026, 12, 5, 12, tzinfo=UTC)
 UUID = "c6b12daa91ad64045b26c1b6452a2a20"
@@ -152,6 +157,19 @@ SMALL = IconModel(
 SMALL_PROFILE = IconProfile(
     variables=tuple(v for v in ICON_D2_VARIABLES if v.short_names[0] in (*SMALL_PARAMS, "HSURF"))
 )
+SMALL_EPS = IconModel(
+    name="icon-d2-eps",
+    path="icon-d2-eps",
+    grid="test grid",
+    params=SMALL_PARAMS,
+    no_step_zero=("VMAX_10M", "TOT_PREC", "SNOW_GSP", "SNOW_CON"),
+    max_lead_hours=3,
+    rate_per_second=1000.0,
+    run_hours=(0, 6, 12, 18),
+    members=(1, 2),
+    static_path="icon-d2",
+)
+SMALL_EPS_PROFILE = IconProfile(variables=SMALL_PROFILE.variables, chunk_cells=64)
 
 
 class FakeDwd:
@@ -162,11 +180,14 @@ class FakeDwd:
         self.calls: list[tuple[str, str]] = []
         self.fail_once: set[str] = set()
         for run in runs:
-            for param, step in model.files():
-                if last_step is not None and run == runs[0] and step > last_step:
+            for e in model.entries():
+                if last_step is not None and run == runs[0] and e.step > last_step:
                     continue
-                url = model.file_url(BASE_URL, run, param, step)
-                self.files[url] = cell_message(param, step, field_values(param, step))
+                url = model.file_url(BASE_URL, run, e.param, e.step, e.member)
+                values = field_values(e.param, e.step)
+                if e.param == "T_2M":
+                    values = values + e.member  # members told apart
+                self.files[url] = cell_message(e.param, e.step, values)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -194,7 +215,7 @@ def make_client(fake: FakeDwd, model: IconModel = SMALL) -> IconClient:
 
 
 def stage_run(tmp_path: Path, model: IconModel = SMALL) -> Path:
-    raw = tmp_path / "raw" / "icon-d2"
+    raw = tmp_path / "raw" / model.name
     report = make_client(FakeDwd(model), model).download_run(RUN, raw)
     assert report.complete, report.failed
     return raw
@@ -471,3 +492,83 @@ def test_end_step_hours(value, units, hours):
 def test_end_step_hours_rejects_unknown_units():
     with pytest.raises(ValueError):
         end_step_hours("3x", "1")
+
+
+# --------------------------------------------------------------------------- ensemble
+
+
+def test_eps_urls_have_the_member_and_take_the_grid_from_icon_d2():
+    url = ICON_D2_EPS.file_url(BASE_URL, RUN, "T_2M", 21, 6)
+    assert url == (
+        "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2-eps/p/T_2M/"
+        "r/2026-12-05T12%3A00/e/06/s/PT021H00M.grib2"
+    )
+    assert ICON_D2_EPS.file_url(BASE_URL, RUN, "CLAT", 0) == (
+        "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p/CLAT/"
+        "r/2026-12-05T12%3A00/s/PT000H00M.grib2"
+    )
+    assert ICON_D2_EPS.members == tuple(range(1, 21))
+    assert ICON_D2_EPS.run_hours == (0, 6, 12, 18)
+
+
+def test_eps_entries_cover_every_member_and_statics_once():
+    entries = ICON_D2_EPS.entries()
+    statics = [e for e in entries if e.param in ("CLAT", "CLON", "HSURF")]
+    assert [(e.param, e.member) for e in statics] == [("CLAT", 0), ("CLON", 0), ("HSURF", 0)]
+    n_params = len(ICON_D2_EPS.params)
+    per_member = n_params * 49 - len(ICON_D2_EPS.no_step_zero)
+    assert len(entries) == 3 + 20 * per_member
+    assert IconFile("T_2M", 7, 3).label == "e03/007H"
+    assert IconFile("T_2M", 7).label == "007H"
+    assert "members" in estimate(ICON_D2_EPS)
+
+
+def test_label_member():
+    assert label_member("012H") == 0
+    assert label_member("e07/012H") == 7
+    with pytest.raises(ValueError):
+        label_member("x7/012H")
+
+
+def test_eps_download_stages_members_and_is_published_heads_the_last_member(tmp_path):
+    fake = FakeDwd(SMALL_EPS)
+    client = make_client(fake, SMALL_EPS)
+    assert client.is_published(RUN)
+    heads = [u for m, u in fake.calls if m == "HEAD"]
+    assert heads and all("/e/02/" in u for u in heads)
+    raw = tmp_path / "raw"
+    report = client.download_run(RUN, raw)
+    assert report.complete and report.fetched == len(SMALL_EPS.entries())
+    stage = RunStage(raw, RUN)
+    assert (stage.path / "T_2M" / "e02" / "003H.grib2").exists()
+    assert (stage.path / "CLAT" / "000H.grib2").exists()
+    manifest = stage.read_manifest()
+    assert manifest["packages"]["T_2M"][:2] == ["e01/000H", "e02/000H"]
+    assert manifest["packages"]["CLAT"] == ["000H"]
+
+
+def test_convert_eps_run_stacks_members(tmp_path):
+    raw = stage_run(tmp_path, SMALL_EPS)
+    report = convert_run(raw, RUN, tmp_path / "z", profile=SMALL_EPS_PROFILE)
+    g = zarr.open_group(str(report.path), mode="r")["surface"]
+    assert g["member"][:].tolist() == [1, 2]
+    assert g["t2m"].shape == (2, 4, N) and g["t2m"].chunks == (2, 4, 64)
+    ok = ~MASKED[g["cell"][:]]
+    t2m = g["t2m"][:]
+    np.testing.assert_allclose(t2m[1, :, ok] - t2m[0, :, ok], 1.0, atol=1e-3)
+    precip = g["precip_total"][:]
+    assert np.isnan(precip[:, 0]).all()
+    np.testing.assert_allclose(precip[:, 1:][:, :, ok], 1.5, atol=1e-3)  # per step, both
+    assert g["orog"].shape == (N,) and g["edge_distance"].shape == (N,)
+
+
+def test_eps_store_reads_every_member_at_a_point(tmp_path):
+    raw = stage_run(tmp_path, SMALL_EPS)
+    report = convert_run(raw, RUN, tmp_path / "z", profile=SMALL_EPS_PROFILE)
+    g = zarr.open_group(str(report.path), mode="r")["surface"]
+    lat, lon = g["lat"][:], g["lon"][:]
+    edge = g["edge_distance"][:]
+    k = int(np.argmax(np.where(MASKED[g["cell"][:]], -1, edge)))
+    data = read_raw(g, "icon-d2-eps", RUN, float(lat[k]), float(lon[k]), member=None)
+    assert data.members == [1, 2] and data.series["t2m"].shape == (2, 4)
+    np.testing.assert_allclose(data.series["t2m"][1] - data.series["t2m"][0], 1.0, atol=1e-3)
