@@ -8,12 +8,21 @@
   wind, gusts, dewpoint, wet-bulb, precipitation type, rain-snow limit
   estimate and apparent temperature.
 
+Unstructured grids (ICON, dimension ``cell``): the point is read from its 4
+nearest cells, weighted by inverse squared distance (``bilinear``), or from the
+nearest one (``nearest``). A point with no cell within ``MAX_CELL_KM``, or whose
+nearest cell lies less than ``MIN_EDGE_KM`` from the edge of the model domain
+(``edge_distance`` stored by the conversion), is ``OutOfDomain``: the edge of a
+limited-area model is driven by its parent model and not worth serving.
+
 Ensembles (IFS-ENS, AROME-PE): ``read_raw(..., member=None)`` reads every member,
 each series is then (member, time), and ``derive`` works member by member. A
 deterministic store has a single member 0, read by default.
 
 No GRIB is read here: only Zarr chunks (deterministic: 1 x all lead times x
-32 x 32 points; ensembles: all members x all lead times x 8 x 8 points).
+32 x 32 points; ensembles: all members x all lead times x 8 x 8 points;
+ICON: all lead times x 1024 cells, read with an orthogonal selection of the
+nearest cells).
 """
 
 from __future__ import annotations
@@ -33,11 +42,17 @@ import zarr
 from zarr.core.sync import sync as zarr_sync
 
 from point import derived
+from point.cells import CellIndex
 
 LATEST = "latest.json"
 Method = Literal["bilinear", "nearest"]
 # Below this share of the total bilinear weight, valid corners are too far: NaN.
 MIN_WEIGHT = 0.25
+# Unstructured grids: cells interpolated, farthest cell read (km), minimum
+# distance of the nearest cell to the edge of the model domain (km).
+CELL_NEIGHBOURS = 4
+MAX_CELL_KM = 5.0
+MIN_EDGE_KM = 20.0
 
 
 class OutOfDomain(ValueError):
@@ -76,16 +91,45 @@ class OpenRun:
     arrays: dict[str, zarr.Array]  # stored variables (axes excluded)
     dims: dict[str, tuple[str, ...]]
     units: dict[str, str]
+    # Unstructured grid (ICON): nearest-cell index and distance of each cell to
+    # the domain edge (km, None if not stored). None on a regular grid, whose
+    # ``lats``/``lons`` are then the axes; here they are per cell.
+    cells: CellIndex | None = None
+    edge: np.ndarray | None = None
+
+    def bounds(self) -> tuple[float, float, float, float]:
+        """(lat_min, lat_max, lon_min, lon_max) of the grid points or cell centres."""
+        if self.cells is not None:
+            return self.cells.bounds()
+        return (
+            float(self.lats.min()),
+            float(self.lats.max()),
+            float(self.lons.min()),
+            float(self.lons.max()),
+        )
 
 
 AXES = ("lat", "lon", "time", "member")
+# Unstructured stores: per-cell coordinates and the DWD cell numbers, not served.
+CELL_AXES = (*AXES, "cell")
+EDGE = "edge_distance"
 
 
 def open_run(group: zarr.Group) -> OpenRun:
-    """Read the axes (one concurrent fetch) and the array metadata of a ``surface`` group."""
+    """Read the axes (one concurrent fetch) and the array metadata of a ``surface`` group.
+
+    A store with a ``cell`` axis (ICON) also loads its ``edge_distance`` and
+    builds the nearest-cell index, once per opened run.
+    """
     handles = dict(group.arrays())
-    lats, lons, seconds, members = fetch([(handles[a], (slice(None),)) for a in AXES])
-    arrays = {n: a for n, a in handles.items() if n not in AXES}
+    unstructured = "cell" in handles
+    loaded = [*AXES, EDGE] if unstructured and EDGE in handles else list(AXES)
+    values = fetch([(handles[a], (slice(None),)) for a in loaded])
+    lats, lons, seconds, members = values[:4]
+    skip = (*CELL_AXES, EDGE) if unstructured else AXES
+    arrays = {n: a for n, a in handles.items() if n not in skip}
+    cells = CellIndex(lats, lons) if unstructured else None
+    edge = np.asarray(values[4], dtype=float) if len(values) > 4 else None
     return OpenRun(
         group,
         np.asarray(lats),
@@ -95,6 +139,8 @@ def open_run(group: zarr.Group) -> OpenRun:
         arrays,
         {n: tuple(a.metadata.dimension_names or ()) for n, a in arrays.items()},
         {n: a.attrs.get("units", "") for n, a in arrays.items()},
+        cells,
+        edge,
     )
 
 
@@ -158,8 +204,13 @@ def fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
     if not items:
         return []
 
+    def get(array: zarr.Array, sel: tuple):
+        if any(isinstance(x, np.ndarray) for x in sel):  # nearest cells of an ICON grid
+            return _async(array).get_orthogonal_selection(sel)
+        return _async(array).getitem(sel)
+
     async def gather() -> list:
-        return await asyncio.gather(*(_async(a).getitem(sel) for a, sel in items))
+        return await asyncio.gather(*(get(a, sel) for a, sel in items))
 
     return [np.asarray(v) for v in zarr_sync(gather())]
 
@@ -205,13 +256,72 @@ def make_stencil(
     return Stencil(i, j, w, float(lats[gi]), float(lons[gj]))
 
 
-def apply_stencil(block: np.ndarray, s: Stencil) -> np.ndarray:
-    """Weighted value of a (..., 2, 2) block, renormalised over non-NaN corners."""
+@dataclass(frozen=True)
+class CellStencil:
+    """Nearest cells of an unstructured grid and their weights."""
+
+    cells: np.ndarray  # positions along ``cell``, ascending
+    weights: np.ndarray  # (k,), same order, sum 1
+    grid_lat: float  # nearest cell centre, for information
+    grid_lon: float
+    distance_km: float  # to the nearest cell centre
+    edge_km: float | None  # nearest cell to the domain edge (None: not stored)
+
+
+def make_cell_stencil(
+    cells: CellIndex,
+    edge: np.ndarray | None,
+    lat: float,
+    lon: float,
+    method: Method = "bilinear",
+    *,
+    min_edge_km: float = MIN_EDGE_KM,
+    max_cell_km: float = MAX_CELL_KM,
+) -> CellStencil:
+    """Nearest cells of (lat, lon): inverse squared distance weights, or nearest only.
+
+    Raises ``OutOfDomain`` when no cell lies within ``max_cell_km`` (outside the
+    model domain or the stored crop) or when the nearest cell is closer than
+    ``min_edge_km`` to the edge of the model domain.
+    """
+    if method not in ("bilinear", "nearest"):
+        raise ValueError(f"unknown method {method!r}")
+    k = CELL_NEIGHBOURS if method == "bilinear" else 1
+    idx, dist = cells.nearest(lat, lon, k, max_cell_km)
+    if idx.size == 0:
+        raise OutOfDomain(f"no model cell within {max_cell_km:g} km of ({lat}, {lon})")
+    edge_km = None if edge is None else float(edge[idx[0]])
+    if edge_km is not None and not edge_km >= min_edge_km:  # NaN: unknown, refused
+        raise OutOfDomain(
+            f"({lat}, {lon}) is {edge_km:.0f} km from the edge of the model domain "
+            f"(minimum {min_edge_km:g} km)"
+        )
+    if dist[0] < 1e-3:  # on a cell centre
+        w = np.zeros(idx.size)
+        w[0] = 1.0
+    else:
+        w = 1.0 / dist**2
+        w /= w.sum()
+    order = np.argsort(idx)
+    return CellStencil(
+        idx[order],
+        w[order],
+        float(cells.lats[idx[0]]),
+        float(cells.lons[idx[0]]),
+        float(dist[0]),
+        edge_km,
+    )
+
+
+def apply_stencil(block: np.ndarray, s: Stencil | CellStencil) -> np.ndarray:
+    """Weighted value of a (..., 2, 2) block (regular grid) or a (..., k) block
+    (nearest cells), renormalised over non-NaN corners or cells."""
     block = np.asarray(block, dtype=float)
     valid = ~np.isnan(block)
     w = np.broadcast_to(s.weights, block.shape)
-    den = np.sum(np.where(valid, w, 0.0), axis=(-2, -1))
-    num = np.sum(np.where(valid, block * w, 0.0), axis=(-2, -1))
+    axes = tuple(range(-s.weights.ndim, 0))
+    den = np.sum(np.where(valid, w, 0.0), axis=axes)
+    num = np.sum(np.where(valid, block * w, 0.0), axis=axes)
     with np.errstate(invalid="ignore", divide="ignore"):
         out = num / den
     if s.weights.max() == 1.0:  # nearest: no fallback to another point
@@ -290,12 +400,14 @@ class PointRequest:
     method: Method = "bilinear"
     variables: Iterable[str] | None = None
     member: int | None = 0
+    # Unstructured grids only: minimum distance to the edge of the model domain.
+    min_edge_km: float = MIN_EDGE_KM
 
 
 @dataclass
 class _Plan:
     data: PointData
-    stencil: Stencil
+    stencil: Stencil | CellStencil
     names: list[str]  # variables to fetch, in the order of ``items``
     items: list[tuple[zarr.Array, tuple]]
 
@@ -303,7 +415,18 @@ class _Plan:
 def _plan(req: PointRequest) -> _Plan:
     """Stencil and chunk selections of one request; raises before any data read."""
     src = req.source if isinstance(req.source, OpenRun) else open_run(req.source)
-    s = make_stencil(src.lats, src.lons, req.lat, req.lon, req.method)
+    s: Stencil | CellStencil
+    if src.cells is not None:
+        s = make_cell_stencil(
+            src.cells, src.edge, req.lat, req.lon, req.method, min_edge_km=req.min_edge_km
+        )
+        static_dims: tuple = ("cell",)
+        field_dims: tuple = ("member", "time", "cell")
+        space: tuple = (s.cells,)
+    else:
+        s = make_stencil(src.lats, src.lons, req.lat, req.lon, req.method)
+        static_dims, field_dims = ("lat", "lon"), ("member", "time", "lat", "lon")
+        space = (slice(s.i, s.i + 2), slice(s.j, s.j + 2))
     times = [req.run + timedelta(seconds=int(x)) for x in src.seconds]
     numbers = src.members
     if req.member is None:
@@ -314,11 +437,7 @@ def _plan(req: PointRequest) -> _Plan:
         raise KeyError(f"unknown member {req.member} (members: {numbers[0]}..{numbers[-1]})")
     wanted = set(req.variables) if req.variables is not None else None
     if wanted is not None:
-        unknown = {
-            n
-            for n in wanted
-            if src.dims.get(n) not in (("lat", "lon"), ("member", "time", "lat", "lon"))
-        }
+        unknown = {n for n in wanted if src.dims.get(n) not in (static_dims, field_dims)}
         if unknown:
             raise KeyError(f"unknown variables: {sorted(unknown)}")
     data = PointData(
@@ -326,16 +445,19 @@ def _plan(req: PointRequest) -> _Plan:
     )
     if req.member is None:
         data.members = list(numbers)
+    if isinstance(s, CellStencil):
+        data.meta["grid_distance_km"] = round(s.distance_km, 2)
+        if s.edge_km is not None:
+            data.meta["domain_edge_km"] = round(s.edge_km, 1)
     plan = _Plan(data, s, [], [])
-    lat_sel, lon_sel = slice(s.i, s.i + 2), slice(s.j, s.j + 2)
     for name, arr in src.arrays.items():
         if wanted is not None and name not in wanted and name != "orog":
             continue
         dims = src.dims[name]
-        if dims == ("lat", "lon"):
-            sel: tuple = (lat_sel, lon_sel)
-        elif dims == ("member", "time", "lat", "lon"):
-            sel = (m_sel, slice(None), lat_sel, lon_sel)
+        if dims == static_dims:
+            sel: tuple = space
+        elif dims == field_dims:
+            sel = (m_sel, slice(None), *space)
         else:
             continue
         plan.names.append(name)
@@ -431,6 +553,7 @@ def derive(
     out = PointData(
         raw.model, raw.run, raw.lat, raw.lon, raw.method, raw.grid_lat, raw.grid_lon, raw.times
     )
+    out.meta = {k: v for k, v in raw.meta.items() if k != "elevation"}
     out.meta["elevation"] = {
         "model": None if model_elev is None else round(model_elev, 1),
         "target": None if target is None else round(target, 1),
@@ -534,6 +657,7 @@ def _derive_members(
             series={n: v[k] for n, v in raw.series.items()},
             units=raw.units,
             static=raw.static,
+            meta=raw.meta,
         )
         outs.append(derive(one, elevation=elevation, dem=fixed))
     first = outs[0]

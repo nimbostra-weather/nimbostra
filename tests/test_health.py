@@ -151,6 +151,8 @@ def test_deploy_units_point_to_real_modules():
         "ingest.ecmwf_fetch",
         "ingest.arome_pe",
         "ingest.pearp_fetch",
+        "ingest.icon_fetch",
+        "ingest.icon_convert",
         "ingest.health",
     }
     for name in modules:

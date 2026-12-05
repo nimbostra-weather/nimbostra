@@ -14,9 +14,14 @@ a deterministic model has the single member 0.
 
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
-(comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``).
-Every response names its data sources in ``attribution``: the ECMWF CC BY 4.0
-terms require it for IFS. Endpoints are plain ``def``: FastAPI runs them in its
+(comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``,
+``icon-d2``).
+Every response names its data sources in ``attribution``: the CC BY 4.0
+terms of ECMWF (IFS) and DWD (ICON) require it.
+
+ICON-D2 covers only part of France (north, east, centre) up to +48 h: a point
+outside its domain or less than 20 km from its edge is refused (422 on the
+point routes, ``unavailable_models`` in the clusters). Endpoints are plain ``def``: FastAPI runs them in its
 thread pool, which suits the blocking Zarr reads.
 
 Responses carry ``Cache-Control`` and an ``ETag`` derived from the run and the
@@ -54,7 +59,15 @@ from ingest.health import (
     disk_thresholds,
     max_age_for,
 )
-from point.reader import ElevationSource, NoRun, OutOfDomain, RunStore, derive, read_raw
+from point.reader import (
+    MIN_EDGE_KM,
+    ElevationSource,
+    NoRun,
+    OutOfDomain,
+    RunStore,
+    derive,
+    read_raw,
+)
 
 API_VERSION = "v1"
 CACHE_SECONDS = 300
@@ -68,7 +81,18 @@ ECMWF_ATTRIBUTION = (
     "Données recadrées, interpolées au point et converties d'unités par Nimbostra ; "
     "l'ECMWF n'est pas responsable de leur exactitude ni de leur utilisation."
 )
-ATTRIBUTIONS = {"meteofrance": METEOFRANCE_ATTRIBUTION, "ecmwf": ECMWF_ATTRIBUTION}
+# DWD open data: CC BY 4.0, source named ("Quelle: Deutscher Wetterdienst") and
+# the changes made.
+DWD_ATTRIBUTION = (
+    "Quelle : Deutscher Wetterdienst (DWD), licence CC BY 4.0 "
+    "(https://creativecommons.org/licenses/by/4.0/). "
+    "Données recadrées, interpolées au point et converties d'unités par Nimbostra."
+)
+ATTRIBUTIONS = {
+    "meteofrance": METEOFRANCE_ATTRIBUTION,
+    "ecmwf": ECMWF_ATTRIBUTION,
+    "dwd": DWD_ATTRIBUTION,
+}
 
 Lat = Annotated[float, Query(ge=-90, le=90, description="Latitude en degrés décimaux")]
 Lon = Annotated[float, Query(ge=-180, le=180, description="Longitude en degrés décimaux")]
@@ -104,6 +128,7 @@ KNOWN_MODELS = {
     "arome-pe": ModelInfo("arome-pe", "AROME-PE (Météo-France)", "0.025°", ensemble=True),
     "arome-ifs": ModelInfo("arome-ifs", "AROME-IFS (Météo-France)", "0.025°"),
     "pearp": ModelInfo("pearp", "PEARP (Météo-France)", "0.1°", ensemble=True),
+    "icon-d2": ModelInfo("icon-d2", "ICON-D2 (DWD)", "2.2 km", provider="dwd"),
 }
 
 
@@ -304,16 +329,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 entry["run"] = None
                 out.append(entry)
                 continue
-            lats, lons = opened.lats, opened.lons
+            lat_min, lat_max, lon_min, lon_max = opened.bounds()
+            domain: dict = {
+                "lat_min": round(lat_min, 4),
+                "lat_max": round(lat_max, 4),
+                "lon_min": round(lon_min, 4),
+                "lon_max": round(lon_max, 4),
+            }
+            if opened.cells is not None:
+                # Bounding box of the stored cells: the domain itself is not a
+                # rectangle, points near its edge are refused.
+                domain["grid"] = "unstructured"
+                domain["cells"] = opened.cells.size
+                if opened.edge is not None:
+                    domain["min_edge_km"] = MIN_EDGE_KM
             entry.update(
                 {
                     "run": run.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "domain": {
-                        "lat_min": round(float(lats[0]), 4),
-                        "lat_max": round(float(lats[-1]), 4),
-                        "lon_min": round(float(lons[0]), 4),
-                        "lon_max": round(float(lons[-1]), 4),
-                    },
+                    "domain": domain,
                     "lead_hours": [int(s) // 3600 for s in opened.seconds],
                     "members": list(opened.members),
                     "variables": dict(opened.units),
@@ -376,7 +409,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model: Annotated[
             str,
             Query(
-                description="Modèle : arome, arpege, ifs, ou un ensemble (ifs-ens, arome-pe, pearp)"
+                description="Modèle : arome, arpege, ifs, icon-d2, ou un ensemble "
+                "(ifs-ens, arome-pe, pearp)"
             ),
         ] = "arome",
         member: Member = None,

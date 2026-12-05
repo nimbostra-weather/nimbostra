@@ -12,6 +12,9 @@ families:
   arome: {weight: 1.0, models: [arome, arome-pe, arome-ifs]}
   arpege: {weight: 1.0, models: [arpege, pearp]}
   ifs: {weight: 1.0, models: [ifs, ifs-ens]}
+  # ICON-D2 (+ ICON-D2-EPS, 20 members, to come): +48 h and part of France only;
+  # outside its domain the family is simply absent from the tubing.
+  icon: {weight: 1.0, models: [icon-d2, icon-d2-eps]}
 
 # Extra factor on deterministic members when averaging a cluster (display
 # only: membership and probabilities are not affected). 1.0 = no boost.

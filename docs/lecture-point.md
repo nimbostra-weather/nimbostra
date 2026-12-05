@@ -1,4 +1,4 @@
-# Lecture d'un point (AROME, ARPEGE, IFS)
+# Lecture d'un point (AROME, ARPEGE, IFS, ICON-D2)
 
 Code : `src/point/reader.py` (lecture et interpolation) et
 `src/point/derived.py` (grandeurs dérivées). Aucune lecture de GRIB :
@@ -19,6 +19,17 @@ AROME (`$DATA_DIR/arome`) comme pour ARPEGE (`$DATA_DIR/arpege`) et IFS
    est écarté et les poids des autres coins renormalisés ; si les coins
    valides pèsent moins de 25 %, la valeur est absente. Un point hors grille
    lève `OutOfDomain`.
+
+   **Grille native ICON (ICON-D2)** : pas d'axes lat/lon mais une dimension
+   `cell` (centres des triangles, ~2,2 km). À l'ouverture du run, les
+   cellules sont rangées par case de 0,05° (`point/cells.py`) ; une requête
+   ne mesure que les distances aux cellules des cases voisines. Le point est
+   la moyenne des 4 cellules les plus proches pondérées par l'inverse du
+   carré de la distance (`method="nearest"` : la plus proche seule), lues en
+   une sélection orthogonale. `OutOfDomain` si aucune cellule n'est à moins
+   de 5 km, ou si la plus proche est à moins de 20 km du bord du domaine
+   (`edge_distance`, choix de Lionel du 2026-12-05). La réponse indique
+   `grid_distance_km` (point → cellule la plus proche) et `domain_edge_km`.
 3. **Altitude cible** (`derive`) : l'altitude donnée (`elevation`, futur
    paramètre `alt=` de l'API), sinon le MNT, sinon l'orographie du modèle
    (pas de correction). La réponse indique `elevation.source` :

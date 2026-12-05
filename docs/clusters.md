@@ -225,6 +225,12 @@ Poids effectifs dans le tubing, six modèles présents, sans décroissance
 | AROME | AROME + 25 AROME-PE = 26 (27 avec AROME-IFS) | 1/26 ≈ 0,0385 (1/27 ≈ 0,0370) | 1 |
 | ARPEGE | ARPEGE + 35 PEARP = 36 | 1/36 ≈ 0,0278 | 1 |
 | IFS | IFS + 50 IFS-ENS (contrôle retiré) = 51 | 1/51 ≈ 0,0196 | 1 |
+| ICON | ICON-D2 seul pour l'instant (+ 20 ICON-D2-EPS à venir = 21) | 1 (1/21 ≈ 0,0476) | 1 |
+
+ICON-D2 ne couvre qu'une partie de la France jusqu'à +48 h : hors de son
+domaine (ou à moins de 20 km du bord) la famille est absente
+(`unavailable_models`), et la règle de couverture des fenêtres l'écarte
+au-delà de J+1.
 
 AROME-IFS (AROME initialisé et forcé par IFS, voir `docs/ingestion-arome-ifs.md`)
 entre dans la famille AROME comme second déterministe : poids d'un membre
