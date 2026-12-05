@@ -1,13 +1,15 @@
-"""Download client for the Météo-France "API Paquets" (deterministic AROME and ARPEGE).
+"""Download client for the Météo-France "API Paquets" (deterministic AROME, AROME-IFS, ARPEGE).
 
 Facts this module relies on (Météo-France Confluence page "API Paquet Modèles",
 data.gouv dataservices "API Paquet AROME" and "API Package ARPEGE", checked
 2026-11-27, and the AROME spike):
-- base ``https://public-api.meteofrance.fr/previnum/DPPaquet{AROME,ARPEGE}/v1``;
+- base ``https://public-api.meteofrance.fr/previnum/DPPaquet{AROME,AROMEIFS,ARPEGE}/v1``;
 - catalogue ``/models/{model}/grids/{grid}/packages/{package}`` lists runs, and with
   ``?referencetime=`` lists one file per lead time (AROME, ``07H``) or per
   lead-time range (ARPEGE, ``000H012H``);
-- download ``.../packages/{package}/product{ARO,ARP}?referencetime=..&time=..&format=grib2``;
+- download ``.../packages/{package}/product{ARO,AROIFS,ARP}?referencetime=..&time=..&format=grib2``;
+  the AROME-IFS names (``DPPaquetAROMEIFS``, model ``AROMEIFS``, ``productAROIFS``)
+  come from the portal swagger "PaquetAROMEIFS" and a probe of 2026-12-05;
   the ARPEGE names (``DPPaquetARPEGE``, ``productARP``, grid ``0.1``) come from a
   request reported working on the Infoclimat forum, not from Météo-France pages;
 - catalogue hrefs may omit the ``/v1`` segment (seen in the spike), we add it back;
@@ -144,7 +146,24 @@ ARPEGE_01 = PaquetsModel(
         PackageSpec("SP2", expected_files=9),
     ),
 )
-MODELS = {m.name: m for m in (AROME_001, ARPEGE_01)}
+# AROME-IFS 0.025° (AROME initialised from and coupled to ECMWF IFS), EURW1S40
+# grid 1121 x 717, 55.4 N-37.5 N, 12 W-16 E. Runs 0/6/12/18z. Files group 6
+# lead times: 00H06H, 07H12H, ... (probe of 2026-12-05). Nine per package up to
+# +51 h (00H06H ... 49H51H), as the 99 files (11 packages x 9) of the
+# data.gouv dataset; TO CONFIRM on a complete run. SP1 and SP2 hold every
+# field used, the orography included (``h`` at +0 h in SP2): no SP3.
+AROME_IFS_0025 = PaquetsModel(
+    name="arome-ifs",
+    api="DPPaquetAROMEIFS",
+    model="AROMEIFS",
+    grid="0.025",
+    product="productAROIFS",
+    packages=(
+        PackageSpec("SP1", expected_files=9),
+        PackageSpec("SP2", expected_files=9),
+    ),
+)
+MODELS = {m.name: m for m in (AROME_001, ARPEGE_01, AROME_IFS_0025)}
 
 
 # --------------------------------------------------------------------------- run / time helpers

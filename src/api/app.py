@@ -102,6 +102,7 @@ KNOWN_MODELS = {
     "ifs": ModelInfo("ifs", "IFS (ECMWF)", "0.1°", provider="ecmwf"),
     "ifs-ens": ModelInfo("ifs-ens", "IFS-ENS (ECMWF)", "0.25°", provider="ecmwf", ensemble=True),
     "arome-pe": ModelInfo("arome-pe", "AROME-PE (Météo-France)", "0.025°", ensemble=True),
+    "arome-ifs": ModelInfo("arome-ifs", "AROME-IFS (Météo-France)", "0.025°"),
     "pearp": ModelInfo("pearp", "PEARP (Météo-France)", "0.1°", ensemble=True),
 }
 

@@ -26,6 +26,7 @@ Run it outside an AROME-PE fetch if possible.
 Usage, from the repository root (``.env`` with METEOFRANCE_APPLICATION_ID):
   PYTHONPATH=src python scripts/probe_arome_ifs.py
   PYTHONPATH=src python scripts/probe_arome_ifs.py --download --wcs
+  PYTHONPATH=src python scripts/probe_arome_ifs.py --run 2026-12-05T06:00:00Z --packages SP1
 """
 
 from __future__ import annotations
@@ -329,6 +330,8 @@ def main() -> int:
     ap.add_argument("--download", action="store_true", help="fetch the first SP1/SP2/SP3 files")
     ap.add_argument("--max-mb", type=int, default=300, help="cap per downloaded file")
     ap.add_argument("--wcs", action="store_true", help="also call WCS GetCapabilities once")
+    ap.add_argument("--run", help="run to list (default: the latest), e.g. 2026-12-05T06:00:00Z")
+    ap.add_argument("--packages", help="comma-separated packages to list (default: all)")
     args = ap.parse_args()
     app_id = os.environ.get("METEOFRANCE_APPLICATION_ID")
     if not app_id:
@@ -347,6 +350,9 @@ def main() -> int:
             else:
                 print(f"\n  ==> base {base}")
                 run = list_runs(p, base)
+                run = args.run or run
+                if args.packages:
+                    PACKAGES[:] = args.packages.split(",")
                 if run:
                     files = list_files(p, base, run)
                     if args.download:
