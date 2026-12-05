@@ -27,12 +27,14 @@ abonnement, inutile ici.
 - Grille EURW1S40 : 0,025°, 1121 × 717 points, 55,4–37,5 N, 12 W–16 E
   (`regular_ll`). Recadrée à l'ingestion sur France + ~100 km.
 - Runs 0, 6, 12 et 18 UTC ; environ 3 jours de runs dans le catalogue.
-- Un fichier regroupe 6 échéances horaires (`00H06H`, `07H12H`, …).
-  **À confirmer** : 9 fichiers par paquet jusqu'à +51 h (`49H51H`), déduit
-  des 99 fichiers (11 paquets × 9) du jeu data.gouv « Paquets Arome IFS -
-  Résolution 0,025° ». Le client attend ces 9 fichiers avant de prendre un run.
-- Publication tardive : le 2026-12-05, les premiers fichiers du run 12z sont
-  apparus à 18:33Z.
+- Un fichier regroupe 6 échéances horaires : 9 fichiers par paquet,
+  `00H06H`, `07H12H`, … `43H48H`, `49H51H`, soit jusqu'à +51 h (vérifié sur
+  le run 06z du 2026-12-05). Le client attend ces 9 fichiers avant de prendre
+  un run.
+- Publication tardive, environ 6 h 30 après l'heure du run : premiers
+  fichiers du run 06z du 2026-12-05 à 12:34Z, du run 12z à 18:33Z (AROME :
+  environ 3 h). Un run publié a donc déjà 7 h ; il en a environ 13 juste
+  avant le suivant.
 - Quota : 100 requêtes par minute (fiche data.gouv « API Paquet AROME IFS »).
 - Licence Ouverte Etalab 2.0, source « Météo-France ».
 
@@ -75,7 +77,8 @@ python -m ingest.mf_paquets_convert convert --model arome-ifs --keep 2
 Unités systemd : `nimbostra-arome-ifs.service` / `.timer` (toutes les
 10 min, à :01). Ajouter `arome-ifs` à `NIMBOSTRA_MODELS` pour le servir et le
 surveiller. Seuil de fraîcheur : 16 h (`ALERT_MAX_AGE_HOURS_AROME_IFS` pour le
-changer), à revoir quand les heures de publication seront mesurées.
+changer) : ~13 h en régime normal, plus la marge du téléchargement ; un run
+manqué déclenche l'alerte.
 
 ## Jeton partagé
 

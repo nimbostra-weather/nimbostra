@@ -49,9 +49,8 @@ GB = 1e9
 # 2026-11, so the published run is up to ~24 h old just before the next one.
 # PEARP: 2 runs a day (00z, 12z), the last lead time published some hours after
 # the run, then ~20 min of download and the conversion.
-# AROME-IFS: the 12z run of 2026-12-05 was still being published at 18:34Z
-# (first files only), so a run may be ~8 h old when published, ~14 h before
-# the next one. To revisit once the publication times are measured.
+# AROME-IFS: published ~6 h 30 after the run time (06z run of 2026-12-05:
+# first files at 12:34Z), so ~13 h old just before the next run is published.
 MIN_MAX_AGE_HOURS = {
     "ifs": 18.0,
     "ifs-ens": 24.0,

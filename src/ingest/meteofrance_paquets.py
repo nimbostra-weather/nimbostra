@@ -148,10 +148,10 @@ ARPEGE_01 = PaquetsModel(
 )
 # AROME-IFS 0.025° (AROME initialised from and coupled to ECMWF IFS), EURW1S40
 # grid 1121 x 717, 55.4 N-37.5 N, 12 W-16 E. Runs 0/6/12/18z. Files group 6
-# lead times: 00H06H, 07H12H, ... (probe of 2026-12-05). Nine per package up to
-# +51 h (00H06H ... 49H51H), as the 99 files (11 packages x 9) of the
-# data.gouv dataset; TO CONFIRM on a complete run. SP1 and SP2 hold every
-# field used, the orography included (``h`` at +0 h in SP2): no SP3.
+# lead times: nine per package up to +51 h, 00H06H ... 43H48H, 49H51H (probe
+# of the complete 06z run of 2026-12-05). Published late: first files of that
+# run at 12:34Z. SP1 and SP2 hold every field used, the orography included
+# (``h`` at +0 h in SP2): no SP3.
 AROME_IFS_0025 = PaquetsModel(
     name="arome-ifs",
     api="DPPaquetAROMEIFS",
