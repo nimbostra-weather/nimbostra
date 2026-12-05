@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import re
 import shutil
 from collections import namedtuple
@@ -51,6 +52,23 @@ def test_fresh_and_stale(tmp_path):
     assert "à jour" in fresh.message()
     stale = check_freshness(tmp_path, now=RUN + timedelta(hours=13))
     assert not stale.ok and "en retard" in stale.message()
+
+
+@pytest.mark.parametrize(
+    "run_text",
+    ["2026-11-27T06:00:00Z", "2026-11-27T06:00:00+00:00", "2026-11-27T07:00:00+01:00"],
+)
+def test_freshness_accepts_z_and_offset_runs(tmp_path, run_text):
+    # AROME-PE wrote latest.json with isoformat() ("+00:00"): it crashed /v1/health.
+    (tmp_path / "latest.json").write_text(json.dumps({"run": run_text, "path": "x.zarr"}))
+    f = check_freshness(tmp_path, "arome-pe", now=RUN + timedelta(hours=5))
+    assert f.run == RUN and f.age_hours == pytest.approx(5.0)
+
+
+def test_unreadable_run_is_not_ok(tmp_path):
+    (tmp_path / "latest.json").write_text(json.dumps({"run": "pas une date", "path": "x"}))
+    f = check_freshness(tmp_path, "arome-pe")
+    assert not f.ok and f.run is None
 
 
 def test_no_run_is_not_ok(tmp_path):

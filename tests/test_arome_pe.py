@@ -459,6 +459,7 @@ def test_convert_run_layout_units_and_attributes(tmp_path):
     assert list(root["surface/time"][:]) == [0, 3600, 7200, 10800]
     latest = json.loads((tmp_path / "zarr" / "latest.json").read_text())
     assert latest["path"] == "20261127T09Z.zarr"
+    assert latest["run"] == "2026-11-27T09:00:00Z"  # same form as the other models
 
 
 def test_convert_deaccumulates_cumulative_precipitation(tmp_path):

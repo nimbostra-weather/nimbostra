@@ -1052,7 +1052,13 @@ def convert_run(
     logger.info("%s: %d fields, %d missing", out, report.fields, report.missing)
     _atomic_write(
         out_dir / LATEST,
-        json.dumps({"run": resolution.run.isoformat(), "path": out.name}).encode(),
+        json.dumps(
+            {
+                # Same "Z" form as the other models' latest.json.
+                "run": resolution.run.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "path": out.name,
+            }
+        ).encode(),
     )
     if keep is not None:
         prune(out_dir, keep, suffix=".zarr")
