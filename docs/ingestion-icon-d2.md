@@ -4,10 +4,13 @@ ICON-D2 passe par `ingest.icon_fetch` (téléchargement fichier par fichier
 depuis le flux « v1 » du DWD) puis par `ingest.icon_convert` (Zarr sur la
 grille native). Aucune clé ni aucun compte n'est nécessaire.
 
-Tranche 1 : téléchargement et Zarr. La lecture d'un point, l'API, l'alerte de
-fraîcheur et les unités systemd viennent à la tranche 2 : **ne pas ajouter
-`icon-d2` à `NIMBOSTRA_MODELS` avant**, le lecteur de point ne connaît pas
-encore la grille native.
+La lecture d'un point sur la grille native est décrite dans
+`docs/lecture-point.md`. Une fois le premier run converti, ajouter `icon-d2`
+à `NIMBOSTRA_MODELS` : l'API le sert (`/v1/raw/icon-d2/point`,
+`/v1/forecast/point?model=icon-d2`), `/v1/health` le surveille (alerte au-delà
+de 12 h, 8 runs par jour) et les clusters le prennent dans la famille
+`icon` de `config/weights.yml`. Unités systemd : `nimbostra-icon-d2.service`
+et `.timer` (`docs/exploitation.md`).
 
 ## Source
 
@@ -44,7 +47,9 @@ France + 100 km** : le bord ouest passe vers 2,2° W à 51° N et vers 0,5° W �
 Choix de Lionel (2026-12-05) : ICON-D2 est exclu pour un point hors domaine
 ou à moins de 20 km du bord (zone forcée par le modèle pilote). La distance au
 bord de chaque cellule est stockée dans le Zarr (`edge_distance`) ; le
-lecteur l'appliquera à la tranche 2.
+lecteur de point refuse (`OutOfDomain`, réponse 422 de l'API) un point dont la
+cellule la plus proche est à moins de 20 km du bord, ou qui n'a aucune
+cellule à moins de 5 km (hors domaine ou hors du recadrage France).
 
 ## Ce qui est téléchargé
 
@@ -103,8 +108,8 @@ regrillage. `$DATA_DIR/icon-d2/20261205T12Z.zarr`, groupe `surface` :
   précision ~5 km, plafonnée à 100 km). Les cellules sans données (bitmap
   DWD) restent en NaN et comptent comme hors domaine.
 
-Taille attendue : quelques centaines de Mo par run (à mesurer sur le premier
-run réel).
+Taille mesurée sur le run 18z du 2026-12-05 : 230 Mo de Zarr pour 404 Mo de
+GRIB téléchargés.
 
 ## Commandes (depuis `src`, venv actif)
 
