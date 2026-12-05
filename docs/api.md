@@ -47,8 +47,8 @@ l'orographie du modèle ; `elevation.source` dit laquelle a servi.
 La correction d'altitude et les grandeurs dérivées sont calculées membre par
 membre, avec la même altitude cible pour tous. Lecture d'un point IFS-ENS
 complet (51 membres × 53 échéances) : ~35 ms de lecture, ~13 ms de calcul,
-~245 Ko de JSON avant compression. Pas de moyenne ni de quantiles pour
-l'instant ; les clusters viendront plus tard.
+~245 Ko de JSON avant compression. Pas de moyenne ni de quantiles sur ces
+routes : les scénarios multi-modèles sont servis par `/v1/clusters/point`.
 
 ```json
 {
@@ -58,6 +58,50 @@ l'instant ; les clusters viendront plus tard.
   "variables": {"temperature": {"units": "degC", "values": [[3.1, 2.8], [3.4, 2.6], [2.9, 3.0]]}}
 }
 ```
+
+### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens]`
+
+Clusters multi-modèles au point (tubing d'Atger pondéré, méthode et
+paramètres dans `docs/clusters.md`), calculés à la demande sur le dernier
+run de chaque modèle servi. Pas de Redis : ~35 ms de lecture et ~35 ms de
+calcul par point mesurés sur le serveur (banc du 2026-12-04).
+
+- `alt` (m) : altitude cible de la correction de t2m ; sinon le MNT, sinon
+  l'orographie du modèle le plus fin. `elevation.source` dit laquelle a servi.
+- `tz` : fuseau IANA de l'appelant. Il fixe seulement le minuit qui termine
+  la série horaire (fin de J+1) ; **toutes les heures restent en UTC** et le
+  site les convertit. UTC par défaut ; fuseau inconnu : `422`.
+- `models` : sous-ensemble des modèles servis, séparés par des virgules (tous
+  par défaut). Un modèle non servi renvoie `404`.
+
+Paramètres du calcul (fichier `config/weights.yml`, empreinte dans
+`config`) : un seul tubing au pas de 3 h sur tous les modèles, rayon absolu
+2, poids de distance précipitations 3, nébulosité basse 2, t2m 1, vent
+(u, v) 0,5 ; tubes de moins de 5 % regroupés dans un cluster `others`.
+
+Réponse (listes colonnaires, alignées sur `times` ou `hourly.times`) :
+
+- `times` : grille de 3 h de la fenêtre (`window`), qui commence 3 h après
+  le run le plus récent ; `hourly.times` : heures pleines de l'heure de la
+  requête jusqu'à minuit fin de J+1 (dans `tz`) ;
+- `clusters` : `kind` (`central`, `tube`, `others`), `probability`,
+  `members` (numéros par modèle), `sourcing` (membres par modèle et par
+  échéance), `series` (moyennes pondérées au pas de 3 h), `hourly`
+  (séries horaires, `smoothed` : modèles lissés depuis le pas de 3 h, de
+  poids 0,5) ; `most_likely` est l'indice du scénario le plus probable
+  (jamais `others`) ;
+- `models` (poids de chaque modèle retenu), `excluded_models` (run qui ne
+  couvre pas la fenêtre), `unavailable_models` (pas de run publié, ou point
+  hors de la grille du modèle), `distance` (variables retenues ou écartées,
+  rayon, dispersion) ;
+- `attribution` : textes des fournisseurs des modèles **retenus** dans le
+  calcul ;
+- `timing` : `read_ms`, `align_ms`, `cluster_ms`, `summary_ms`, `total_ms`.
+
+Le schéma détaillé d'un cluster est dans `docs/clusters.md` (« Format de
+sortie et sourcing »). Erreurs propres à cette route : `422` si le point est
+hors de la grille de tous les modèles demandés, `503` si aucun run n'est
+publié ou si aucun modèle ne couvre la fenêtre (runs trop anciens).
 
 ## Format de réponse (point)
 
@@ -92,14 +136,17 @@ l'instant ; les clusters viendront plus tard.
 
 ## Temps de traitement
 
-Chaque réponse 200 de `/v1/models`, `/v1/raw/{model}/point` et
-`/v1/forecast/point` porte un objet `timing`, en millisecondes (1 décimale),
+Chaque réponse 200 de `/v1/models`, `/v1/raw/{model}/point`,
+`/v1/forecast/point` et `/v1/clusters/point` porte un objet `timing`, en millisecondes (1 décimale),
 mesuré côté serveur :
 
 | Champ | Contenu | Routes |
 |-------|---------|--------|
 | `read_ms` | ouverture du run courant et lecture Zarr du point (ou des métadonnées pour `/v1/models`) | toutes |
 | `derive_ms` | correction d'altitude et grandeurs dérivées | `/v1/forecast/point` |
+| `align_ms` | correction d'altitude et mise des membres sur la grille commune (3 h et horaire) | `/v1/clusters/point` |
+| `cluster_ms` | tubing | `/v1/clusters/point` |
+| `summary_ms` | moyennes et sourcing par cluster | `/v1/clusters/point` |
 | `total_ms` | du début du traitement jusqu'à la construction de la réponse (seul l'encodage JSON final n'est pas compté) | toutes |
 
 Les mêmes valeurs sont envoyées dans l'en-tête standard `Server-Timing`
@@ -113,8 +160,8 @@ Une réponse servie depuis un cache (navigateur, `max-age=300`) garde le
 | Code | Cas |
 |------|-----|
 | 404 | modèle inconnu |
-| 422 | paramètre invalide, point hors du domaine du modèle, variable inconnue, membre absent du run |
-| 503 | aucun run publié pour ce modèle |
+| 422 | paramètre invalide, point hors du domaine du modèle, variable inconnue, membre absent du run, fuseau inconnu |
+| 503 | aucun run publié pour ce modèle ; clusters : aucun modèle ne couvre la fenêtre |
 
 ## Cache
 
@@ -123,5 +170,8 @@ dépend du run et des paramètres : un client qui renvoie `If-None-Match`
 reçoit `304` tant qu'aucun nouveau run n'est publié. L'`ETag` est calculé à
 partir du run et des paramètres seulement, jamais du corps : le `timing`, qui
 change à chaque appel, ne le modifie donc pas. Le `304` est renvoyé avant toute
-lecture Zarr, sans corps ni `Server-Timing`. Pas de Redis à ce stade
-(lecture d'un point en ~20 ms).
+lecture Zarr, sans corps ni `Server-Timing`. Pour `/v1/clusters/point`,
+l'`ETag` dépend aussi du run de chaque modèle, de l'empreinte de
+`config/weights.yml` et de la première heure de la série horaire : il change
+à chaque heure pleine. Pas de Redis à ce stade (lecture d'un point en
+~20 ms, clusters en moins de 0,1 s).
