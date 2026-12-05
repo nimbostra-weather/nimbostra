@@ -33,6 +33,7 @@ from ingest.icon_zarr import (
 )
 from ingest.meteofrance_paquets import RunStage
 from ingest.meteofrance_wcs import BBox, RateLimiter, RetryPolicy
+from ingest.mf_paquets_zarr import end_step_hours
 
 RUN = datetime(2026, 12, 5, 12, tzinfo=UTC)
 UUID = "c6b12daa91ad64045b26c1b6452a2a20"
@@ -72,12 +73,15 @@ def cell_message(param: str, step: int, values: np.ndarray, uuid: str = UUID) ->
         eccodes.codes_set(gid, "parameterNumber", num)
         eccodes.codes_set(gid, "typeOfFirstFixedSurface", ltype)
         eccodes.codes_set(gid, "scaledValueOfFirstFixedSurface", level)
+        # Real DWD files count steps in minutes: eccodes reads endStep as "1440m".
+        eccodes.codes_set(gid, "stepUnits", 0)
         if kind == "instant":
-            eccodes.codes_set(gid, "step", step)
+            eccodes.codes_set(gid, "step", step * 60)
         else:
             eccodes.codes_set_string(gid, "stepType", kind)
-            eccodes.codes_set(gid, "startStep", 0 if kind == "accum" else max(step - 1, 0))
-            eccodes.codes_set(gid, "endStep", step)
+            start = 0 if kind == "accum" else max(step - 1, 0)
+            eccodes.codes_set(gid, "startStep", start * 60)
+            eccodes.codes_set(gid, "endStep", step * 60)
         eccodes.codes_set(gid, "bitsPerValue", 24)
         v = np.asarray(values, dtype=np.float64)
         if np.isnan(v).any():
@@ -431,3 +435,39 @@ def test_cli_convert_publishes_and_points_latest(tmp_path, monkeypatch):
 
 def test_step_label():
     assert step_label(7) == "007H"
+
+
+def test_staged_messages_count_steps_in_minutes_like_dwd():
+    # The DWD files of 2026-12-05 18z made eccodes answer "0m" at +0 h, which
+    # broke ``int(endStep)``; whole hours come back as plain numbers.
+    def end_step(param: str, step: int):
+        gid = eccodes.codes_new_from_message(cell_message(param, step, field_values(param, step)))
+        try:
+            return eccodes.codes_get(gid, "endStep")
+        finally:
+            eccodes.codes_release(gid)
+
+    assert end_step("CLAT", 0) == "0m"
+    assert end_step("T_2M", 24) == 24
+
+
+@pytest.mark.parametrize(
+    ("value", "units", "hours"),
+    [
+        ("0m", "0", 0),
+        ("1440m", "0", 24),
+        (24, "1", 24),
+        ("24", "1", 24),
+        ("90m", "0", 1),
+        ("1440", "0", 24),
+        ("2D", "1", 48),
+        ("7200s", "13", 2),
+    ],
+)
+def test_end_step_hours(value, units, hours):
+    assert end_step_hours(value, units) == hours
+
+
+def test_end_step_hours_rejects_unknown_units():
+    with pytest.raises(ValueError):
+        end_step_hours("3x", "1")

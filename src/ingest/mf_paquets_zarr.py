@@ -519,6 +519,40 @@ def read_messages_eccodes(
                 eccodes.codes_release(gid)
 
 
+# GRIB stepUnits code -> seconds per unit (code table 4.4).
+_STEP_UNIT_SECONDS = {
+    "0": 60,
+    "1": 3600,
+    "2": 86400,
+    "10": 3 * 3600,
+    "11": 6 * 3600,
+    "12": 12 * 3600,
+    "13": 1,
+}
+# Unit suffix eccodes appends to a step that is not in hours (e.g. DWD ICON ``0m``).
+_STEP_SUFFIX_SECONDS = {"s": 1, "m": 60, "h": 3600, "D": 86400}
+
+
+def end_step_hours(value: str, step_units: str = "1") -> int:
+    """The ``endStep`` key in whole hours.
+
+    eccodes returns ``24`` for an hourly step but ``1440m`` when the message
+    counts in minutes (DWD ICON-D2, 2026-12-05): the suffix wins over
+    ``stepUnits``, a bare number is in ``stepUnits``.
+    """
+    m = re.fullmatch(r"\s*(-?\d+)\s*([A-Za-z]*)\s*", str(value))
+    if not m:
+        raise ValueError(f"unexpected endStep {value!r}")
+    number, suffix = int(m.group(1)), m.group(2)
+    if suffix:
+        if suffix not in _STEP_SUFFIX_SECONDS:
+            raise ValueError(f"unexpected endStep unit {value!r}")
+        seconds = number * _STEP_SUFFIX_SECONDS[suffix]
+    else:
+        seconds = number * _STEP_UNIT_SECONDS.get(str(step_units), 3600)
+    return seconds // 3600
+
+
 def _meta(eccodes, gid) -> MessageMeta:
     def get(key: str, default: str = "") -> str:
         try:
@@ -531,10 +565,7 @@ def _meta(eccodes, gid) -> MessageMeta:
         short = "d{}c{}n{}".format(
             get("discipline"), get("parameterCategory"), get("parameterNumber")
         )
-    unit = get("stepUnits", "1")
-    end_step = int(get("endStep", "0"))
-    if unit == "0":  # minutes
-        end_step //= 60
+    end_step = end_step_hours(get("endStep", "0"), get("stepUnits", "1"))
     return MessageMeta(
         short_name=short,
         type_of_level=get("typeOfLevel"),
