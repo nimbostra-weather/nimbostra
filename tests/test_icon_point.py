@@ -199,6 +199,15 @@ def test_variable_selection_and_out_of_domain(tmp_path):
         read_raw(store.open(p), "icon-d2", run, 45.5, 2.1)
 
 
+def test_open_run_leaves_edge_distance_on_disk(tmp_path):
+    make_icon_store(tmp_path, chunk=16)
+    store = RunStore(tmp_path, "icon-d2")
+    _, p = store.latest()
+    opened = store.open(p)
+    assert isinstance(opened.edge, zarr.Array)  # read per point, not at open
+    assert "edge_distance" not in opened.arrays
+
+
 def test_store_without_edge_distance_reads_up_to_the_edge(tmp_path):
     make_icon_store(tmp_path, edge=False)
     store = RunStore(tmp_path, "icon-d2")

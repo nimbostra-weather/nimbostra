@@ -93,9 +93,10 @@ class OpenRun:
     units: dict[str, str]
     # Unstructured grid (ICON): nearest-cell index and distance of each cell to
     # the domain edge (km, None if not stored). None on a regular grid, whose
-    # ``lats``/``lons`` are then the axes; here they are per cell.
+    # ``lats``/``lons`` are then the axes; here they are per cell. ``edge`` is
+    # left on disk (a zarr array) and only the nearest cell's value is read.
     cells: CellIndex | None = None
-    edge: np.ndarray | None = None
+    edge: np.ndarray | zarr.Array | None = None
 
     def bounds(self) -> tuple[float, float, float, float]:
         """(lat_min, lat_max, lon_min, lon_max) of the grid points or cell centres."""
@@ -118,18 +119,18 @@ EDGE = "edge_distance"
 def open_run(group: zarr.Group) -> OpenRun:
     """Read the axes (one concurrent fetch) and the array metadata of a ``surface`` group.
 
-    A store with a ``cell`` axis (ICON) also loads its ``edge_distance`` and
-    builds the nearest-cell index, once per opened run.
+    A store with a ``cell`` axis (ICON) also builds the nearest-cell index, once
+    per opened run. Its ``edge_distance`` is not loaded: the first ICON-D2-EPS
+    stores chunk it by 64 cells, ~3000 files read in ~1.3 s; a point reads
+    only the value of its nearest cell (one chunk).
     """
     handles = dict(group.arrays())
     unstructured = "cell" in handles
-    loaded = [*AXES, EDGE] if unstructured and EDGE in handles else list(AXES)
-    values = fetch([(handles[a], (slice(None),)) for a in loaded])
-    lats, lons, seconds, members = values[:4]
+    lats, lons, seconds, members = fetch([(handles[a], (slice(None),)) for a in AXES])
     skip = (*CELL_AXES, EDGE) if unstructured else AXES
     arrays = {n: a for n, a in handles.items() if n not in skip}
     cells = CellIndex(lats, lons) if unstructured else None
-    edge = np.asarray(values[4], dtype=float) if len(values) > 4 else None
+    edge = handles.get(EDGE) if unstructured else None
     return OpenRun(
         group,
         np.asarray(lats),
@@ -270,7 +271,7 @@ class CellStencil:
 
 def make_cell_stencil(
     cells: CellIndex,
-    edge: np.ndarray | None,
+    edge: np.ndarray | zarr.Array | None,
     lat: float,
     lon: float,
     method: Method = "bilinear",
@@ -290,7 +291,7 @@ def make_cell_stencil(
     idx, dist = cells.nearest(lat, lon, k, max_cell_km)
     if idx.size == 0:
         raise OutOfDomain(f"no model cell within {max_cell_km:g} km of ({lat}, {lon})")
-    edge_km = None if edge is None else float(edge[idx[0]])
+    edge_km = None if edge is None else float(edge[int(idx[0])])
     if edge_km is not None and not edge_km >= min_edge_km:  # NaN: unknown, refused
         raise OutOfDomain(
             f"({lat}, {lon}) is {edge_km:.0f} km from the edge of the model domain "
