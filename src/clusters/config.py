@@ -38,6 +38,16 @@ class ClusterConfig:
     decay_floor: float = 0.5
     step_hours: int = 3
     window_hours: int = 48
+    # Windows of the API (one tubing each): the first from the latest run to
+    # midnight (local) at the end of day J + ``first_until_day``, then one per
+    # local day up to J + ``until_day``. A model enters a window when it has
+    # at least ``min_coverage`` of its time steps; a day window uses the
+    # finest of ``window_steps`` that admits the same models as the coarsest
+    # (IFS and IFS-ENS are 6-hourly after +144 h).
+    first_until_day: int = 1
+    until_day: int = 7
+    min_coverage: float = 0.75
+    window_steps: tuple[int, ...] = (3, 6)
     # Hourly series per cluster: from the request time to midnight (local) at
     # the end of day J + ``hourly_until_day`` (0 = today only, None = none),
     # 3-hourly after. Values smoothed from a coarser step weigh
@@ -87,6 +97,12 @@ class ClusterConfig:
             raise ValueError("interpolated_weight must be in (0, 1]")
         if self.step_hours <= 0 or self.window_hours < self.step_hours:
             raise ValueError("step_hours > 0 and window_hours >= step_hours")
+        if not 0 <= self.first_until_day <= self.until_day:
+            raise ValueError("windows: 0 <= first_until_day <= until_day")
+        if not 0 < self.min_coverage <= 1:
+            raise ValueError("windows: min_coverage in (0, 1]")
+        if not self.window_steps or any(s <= 0 or 24 % s for s in self.window_steps):
+            raise ValueError("windows: steps must divide 24 h")
         for name, v in self.variables.items():
             if v.weight < 0 or v.scale <= 0:
                 raise ValueError(f"distance variable {name}: weight >= 0 and scale > 0")
@@ -169,6 +185,12 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         "decay": [cfg.decay_start, cfg.decay_floor],
         "step": cfg.step_hours,
         "window": cfg.window_hours,
+        "windows": [
+            cfg.first_until_day,
+            cfg.until_day,
+            cfg.min_coverage,
+            sorted(cfg.window_steps),
+        ],
         "hourly": [
             cfg.hourly_until_day,
             cfg.interpolated_weight,
@@ -199,12 +221,17 @@ def from_dict(data: dict) -> ClusterConfig:
     distance = data.get("distance") or {}
     tubing = data.get("tubing") or {}
     hourly = data.get("hourly") or {}
+    windows = data.get("windows") or {}
     kwargs: dict = {
         "deterministic_boost": float(data.get("deterministic_boost", 3.0)),
         "decay_start": float(decay.get("start", 0.75)),
         "decay_floor": float(decay.get("floor", 0.5)),
         "step_hours": int(data.get("step_hours", 3)),
         "window_hours": int(data.get("window_hours", 48)),
+        "first_until_day": int(windows.get("first_until_day", 1)),
+        "until_day": int(windows.get("until_day", 7)),
+        "min_coverage": float(windows.get("min_coverage", 0.75)),
+        "window_steps": tuple(int(x) for x in windows.get("steps", (3, 6))),
         "hourly_until_day": _opt_int(hourly.get("until_day", 1)),
         "interpolated_weight": float(hourly.get("interpolated_weight", 0.5)),
         "timezone": str(hourly.get("timezone", "UTC")),

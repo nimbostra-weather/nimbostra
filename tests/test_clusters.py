@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import zarr
 
-from clusters import align, config, tubing
+from clusters import align, config, engine, tubing
 from clusters.engine import (
     ModelRead,
     align_members,
@@ -652,3 +652,109 @@ def test_small_tubes_grouped_in_others():
     raw = replace(config.ClusterConfig(), min_probability=0.0, fingerprint="")
     body = cluster_point(reads, 45.9, 6.1, raw, **window).body
     assert not any(c["kind"] == "others" for c in body["clusters"])
+
+
+# --------------------------------------------------------------------------- day windows
+
+
+def test_partial_coverage_admits_model_and_keeps_common_steps():
+    cfg = config.ClusterConfig()
+    # AROME-PE ends at +51 h; window +3 to +60 h: 17 of 20 steps (85 %).
+    reads = [_read("arome-pe", range(25), last=51), _read("pearp", range(35), last=102)]
+    a = align_members(reads, cfg, None, start=RUN + 3 * H, end=RUN + 60 * H)
+    by_model = {m["model"]: m for m in a.models}
+    assert by_model["arome-pe"]["coverage"] == pytest.approx(17 / 20, abs=1e-3)
+    assert by_model["pearp"]["coverage"] == 1.0
+    # Steps after +51 h are NaN for AROME-PE and leave the distance for everyone.
+    f = features(a, cfg)
+    assert f.entries == 5 * 17
+    # Below 75 %: excluded, with its coverage.
+    b = align_members(reads, cfg, None, start=RUN + 3 * H, end=RUN + 72 * H)
+    assert b.excluded[0]["model"] == "arome-pe"
+    assert b.excluded[0]["coverage"] == pytest.approx(17 / 24, abs=1e-3)
+    assert "covers 71%" in b.excluded[0]["reason"]
+
+
+def test_duplicate_kept_when_the_deterministic_run_is_not_in_the_window():
+    cfg = config.ClusterConfig()
+    # IFS 06z-like run to +144 h, IFS-ENS to +168 h: on day +150..+168 only IFS-ENS.
+    reads = [
+        _read("ifs", [0], step=3, last=144),
+        _read("ifs-ens", range(51), step=6, last=168),
+    ]
+    a = align_members(reads, cfg, None, start=RUN + 150 * H, end=RUN + 168 * H, step=6)
+    assert [m["model"] for m in a.models] == ["ifs-ens"]
+    assert a.models[0]["members"] == 51 and a.models[0]["dropped_members"] == []
+
+
+def test_day_windows_utc_and_local():
+    cfg = config.ClusterConfig()
+    now = RUN + 10 * H  # 2026-12-03 10 UTC
+    w = engine.day_windows(now, cfg)
+    assert [x.days for x in w] == [[0, 1], [2], [3], [4], [5], [6], [7]]
+    assert w[0].after is None and w[0].end == datetime(2026, 12, 5, tzinfo=UTC)
+    assert w[1].after == w[0].end and w[-1].end == datetime(2026, 12, 11, tzinfo=UTC)
+    paris = engine.day_windows(now, cfg, "Europe/Paris", until_day=3)
+    assert paris[0].end == datetime(2026, 12, 4, 23, tzinfo=UTC)
+    assert [x.days for x in paris] == [[0, 1], [2], [3]]
+    assert [x.days for x in engine.day_windows(now, cfg, until_day=0)] == [[0]]
+
+
+def _six_models():
+    return [
+        _read("arome", [0], last=51),
+        _read("arome-pe", range(25), last=51),
+        _read("arpege", [0], last=102),
+        _read("pearp", range(35), last=102),
+        _read("ifs", [0], step=3, last=144),
+        _ifs_ens_to_168(),
+    ]
+
+
+def _ifs_ens_to_168():
+    """IFS-ENS: 3-hourly to +144 h, then 6-hourly to +168 h."""
+    r = _read("ifs-ens", range(51), step=3, last=168)
+    keep = [i for i, t in enumerate(r.times) if t - RUN <= 144 * H or (t - RUN) % (6 * H) == 0 * H]
+    r.times = [r.times[i] for i in keep]
+    r.series = {k: v[:, keep] for k, v in r.series.items()}
+    return r
+
+
+def test_cluster_days_each_model_where_it_covers():
+    cfg = config.ClusterConfig()
+    res = engine.cluster_days(_six_models(), 45.9, 6.1, cfg, now=RUN + 1 * H)
+    body = res.body
+    windows = body["windows"]
+    assert [w["days"] for w in windows] == [[0, 1], [2], [3], [4], [5], [6], [7]]
+    by_day = {w["days"][-1]: w for w in windows}
+    models = {d: [m["model"] for m in w.get("models", [])] for d, w in by_day.items()}
+    # J..J+1 (to +48 h): every model. J+2 (+48..+72): AROME(-PE) cover +51 h only.
+    assert models[1] == ["arome", "arome-pe", "arpege", "pearp", "ifs", "ifs-ens"]
+    assert models[2] == ["arpege", "pearp", "ifs", "ifs-ens"]
+    # J+4 (+96..+120): ARPEGE/PEARP to +102 h, 25 %.
+    assert models[4] == ["ifs", "ifs-ens"]
+    assert by_day[4]["excluded_models"][2]["coverage"] == 0.25
+    # J+6 (+144..+168): IFS stops at +144 h, IFS-ENS is 6-hourly: 6 h grid,
+    # and IFS-ENS keeps its control member without IFS.
+    assert models[6] == ["ifs-ens"] and by_day[6]["window"]["step_hours"] == 6
+    assert by_day[6]["models"][0]["dropped_members"] == []
+    assert by_day[5]["window"]["step_hours"] == 3
+    # J+7 is beyond every run.
+    assert by_day[7]["error"] == "no model covers the window"
+    # Windows tile the time axis: each starts one step after the previous end.
+    ends = [w["window"]["end"] for w in windows[:6]]
+    starts = [w["window"]["start"] for w in windows[1:6]]
+    assert ends[0] == "2026-12-05T00:00:00Z" and starts[0] == "2026-12-05T03:00:00Z"
+    assert ends[:-1] == [f"2026-12-{d:02d}T00:00:00Z" for d in range(5, 10)]
+    assert starts[-1] == "2026-12-09T06:00:00Z"
+    # Only the first window has hourly series.
+    assert body["hourly"]["times"][0] == "2026-12-03T01:00:00Z"
+    assert "hourly" in windows[0]["clusters"][0] and "hourly" not in windows[1]["clusters"][0]
+    assert set(res.timing) == {"align_ms", "cluster_ms", "summary_ms"}
+
+
+def test_cluster_days_fails_only_when_no_window_works():
+    cfg = config.ClusterConfig()
+    reads = [_read("arome", [0], last=12)]
+    with pytest.raises(ValueError, match="no model covers"):
+        engine.cluster_days(reads, 45.9, 6.1, cfg, now=RUN + 1 * H)

@@ -28,6 +28,19 @@ range_decay:
 step_hours: 3
 window_hours: 48
 
+# Windows of the API (one tubing each, docs/clusters.md "Fenêtres par jour"):
+# the first from the latest run to midnight local time at the end of day
+# J + first_until_day (with the hourly series), then one window per local day
+# up to J + until_day. A model enters a window when it covers at least
+# min_coverage of its steps (distance on the steps every member has). A day
+# window uses the finest of `steps` that admits the same models as the
+# coarsest: IFS and IFS-ENS are 6-hourly after +144 h.
+windows:
+  first_until_day: 1
+  until_day: 7
+  min_coverage: 0.75
+  steps: [3, 6]
+
 # Hourly series per cluster on the short range (the tubing stays 3-hourly
 # with every model): from the request time t0 to midnight local time at the
 # end of day J + until_day (1: today and tomorrow, 3-hourly from J+2;
