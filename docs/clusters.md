@@ -699,8 +699,8 @@ fixes par fenêtre pour commencer (choix de Lionel), à mesurer au banc.
 - **Banc** : `python -m clusters.bench --engine synoptic` (ou `both`) calcule
   les fenêtres par jour comme l'API et compte clusters, probabilité centrale
   et clusters d'une seule famille par type de fenêtre.
-- Pas encore de route d'API (tranche 4 : `engine=synoptic` sur
-  `/v1/clusters/point`).
+- **API** : `GET /v1/clusters/point?...&engine=synoptic` (`docs/api.md`) ;
+  le moteur surface reste le défaut. La boîte n'est lue que pour ce moteur.
 - Moyennes, quantiles et parts nuageuses utilisent les poids de
   `config/means.yml`, communs aux deux moteurs (`mean_weights`) ; la série
   `pressure_msl` prend le multiplicateur `mslp` de `variable_weights`.

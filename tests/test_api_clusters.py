@@ -128,3 +128,29 @@ def test_clusters_until_day(client):
     assert body["hourly"]["times"][-1] == "2026-12-05T00:00:00Z"
     r = client.get("/v1/clusters/point", params={**PARAMS, "until_day": 8})
     assert r.status_code == 422
+
+
+def test_clusters_synoptic_engine(tmp_path):
+    client, _ = _app(tmp_path)
+    r = client.get("/v1/clusters/point", params={**PARAMS, "engine": "synoptic"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["engine"] == "synoptic"
+    first = body["windows"][0]
+    assert first["engine"] == "synoptic" and first["days"] == [0, 1]
+    assert first["distance"]["variables"] == ["precip3h"]  # rain only at J-J+1
+    best = first["clusters"][first["most_likely"]]
+    assert "pressure_msl" in best["series"]
+    surface = client.get("/v1/clusters/point", params=PARAMS)
+    assert "engine" not in surface.json()
+    assert surface.headers["etag"] != r.headers["etag"]
+    bad = client.get("/v1/clusters/point", params={**PARAMS, "engine": "other"})
+    assert bad.status_code == 422
+
+
+def test_clusters_synoptic_engine_not_configured(tmp_path):
+    client, _ = _app(tmp_path)
+    client.app.state.settings.synoptic = None  # clusters.yml without a synoptic section
+    r = client.get("/v1/clusters/point", params={**PARAMS, "engine": "synoptic"})
+    assert r.status_code == 400
+    assert client.get("/v1/clusters/point", params=PARAMS).status_code == 200
