@@ -1,4 +1,9 @@
-"""Cluster parameters, read from ``config/weights.yml`` (see docs/clusters.md)."""
+"""Cluster parameters, read from ``config/clusters.yml`` and ``config/means.yml``.
+
+``clusters.yml``: families, windows, distance, tubing (who is in which cluster).
+``means.yml``: weights of the cluster means only, shared by every cluster
+engine (see docs/clusters.md).
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,9 @@ from pathlib import Path
 
 import yaml
 
-DEFAULT_PATH = Path(__file__).resolve().parents[2] / "config" / "weights.yml"
+DEFAULT_PATH = Path(__file__).resolve().parents[2] / "config" / "clusters.yml"
+# Looked for next to the clusters file; absent: neutral means (boost 3, factors 1).
+MEANS_NAME = "means.yml"
 DEFAULT_FAMILY_WEIGHT = 1.0
 # A deterministic model and its ensemble form one family (same model, same physics).
 DEFAULT_FAMILIES: dict[str, tuple[float, tuple[str, ...]]] = {
@@ -19,8 +26,8 @@ DEFAULT_FAMILIES: dict[str, tuple[float, tuple[str, ...]]] = {
 }
 TRANSFORMS = ("sqrt", "log1p", "none")
 CENTERINGS = ("none", "family")
-# Parameters of the cluster means that can get a per-family multiplier
-# (``averaging.variables``). ``wind`` covers u10/v10, so speed and direction
+# Parameters of the cluster means that can get a multiplier per model or
+# family (``variable_weights`` of means.yml). ``wind`` covers u10/v10, so speed and direction
 # are averaged with the same weights; ``precip`` the 3 h and hourly amounts.
 AVERAGING_VARIABLES = ("t2m", "precip", "wind", "gust", "lcc", "tcc")
 # Series field of the engines -> averaging parameter.
@@ -34,12 +41,11 @@ FIELD_PARAMETER = {
     "lcc": "lcc",
     "tcc": "tcc",
 }
-# Keys accepted in weights.yml, by section (anything else is an error: a typo
+# Keys accepted in clusters.yml ("") and means.yml ("means"), by section (anything else is an error: a typo
 # must not be silently ignored).
 _KEYS = {
     "": {
         "families",
-        "averaging",
         "range_decay",
         "step_hours",
         "window_hours",
@@ -50,11 +56,10 @@ _KEYS = {
         "duplicates",
     },
     "families.*": {"weight", "models"},
-    "averaging": {"deterministic_boost", "families", "variables"},
-    "averaging.families.*": {"weight", "deterministic_boost"},
+    "means": {"deterministic_boost", "interpolated_weight", "family_weights", "variable_weights"},
     "range_decay": {"start", "floor"},
     "windows": {"first_until_day", "until_day", "min_coverage", "steps"},
-    "hourly": {"until_day", "interpolated_weight", "timezone"},
+    "hourly": {"until_day", "timezone"},
     "distance": {"centering", "precip_transform", "dry_threshold", "variables"},
     "distance.variables.*": {"weight", "scale"},
     "tubing": {"central_radius", "central_std", "central_variance_fraction", "min_probability"},
@@ -74,13 +79,13 @@ class ClusterConfig:
     families: dict[str, tuple[float, tuple[str, ...]]] = field(
         default_factory=lambda: dict(DEFAULT_FAMILIES)
     )
-    # Cluster means only (``averaging``): weight of a deterministic run
-    # relative to one member of its family, optionally per family.
+    # Cluster means only (means.yml): weight of a deterministic run relative
+    # to one member of its family.
     deterministic_boost: float = 3.0
-    family_boosts: dict[str, float] = field(default_factory=dict)
-    # Extra factor of a family in the means (relative weight of the families).
+    # means.yml family_weights: share of each family in the means (default 1).
     mean_family_weights: dict[str, float] = field(default_factory=dict)
-    # parameter (AVERAGING_VARIABLES) -> family -> multiplier in the means.
+    # means.yml variable_weights: parameter (AVERAGING_VARIABLES) -> model or
+    # family -> multiplier in the means (a model's own value wins over its family's).
     mean_variable_weights: dict[str, dict[str, float]] = field(default_factory=dict)
     decay_start: float = 0.75
     decay_floor: float = 0.5
@@ -168,48 +173,53 @@ class ClusterConfig:
             object.__setattr__(self, "fingerprint", _fingerprint(self))
 
     def _check_averaging(self) -> None:
-        def check(where: str, family: str, value: float) -> None:
-            if family not in self.families:
+        models = {m for _, ms in self.families.values() for m in ms}
+
+        def check(where: str, key: str, value: float, allow_models: bool) -> None:
+            known = key in self.families or (allow_models and key in models)
+            if not known:
+                kind = "family or model" if allow_models else "family"
                 raise ValueError(
-                    f"{where}: unknown family {family!r} (declared: {', '.join(self.families)})"
+                    f"means.yml {where}: unknown {kind} {key!r} "
+                    f"(families: {', '.join(self.families)})"
                 )
             if not value > 0:
-                raise ValueError(f"{where}.{family} must be > 0")
+                raise ValueError(f"means.yml {where}.{key} must be > 0")
 
         if not self.deterministic_boost > 0:
-            raise ValueError("averaging.deterministic_boost must be > 0")
-        for f, v in self.family_boosts.items():
-            check("averaging.families (deterministic_boost)", f, v)
+            raise ValueError("means.yml deterministic_boost must be > 0")
         for f, v in self.mean_family_weights.items():
-            check("averaging.families (weight)", f, v)
-        for var, by_family in self.mean_variable_weights.items():
+            check("family_weights", f, v, allow_models=False)
+        for var, by_key in self.mean_variable_weights.items():
             if var not in AVERAGING_VARIABLES:
                 raise ValueError(
-                    f"averaging.variables: unknown parameter {var!r} "
+                    f"means.yml variable_weights: unknown parameter {var!r} "
                     f"(one of {', '.join(AVERAGING_VARIABLES)})"
                 )
-            for f, v in by_family.items():
-                check(f"averaging.variables.{var}", f, v)
+            for k, v in by_key.items():
+                check(f"variable_weights.{var}", k, v, allow_models=True)
 
     def mean_factor(self, model: str, deterministic: bool, field_name: str | None = None) -> float:
         """Factor on a member's weight in the cluster means (never in the tubing).
 
-        family weight in the means x deterministic boost (deterministic runs
-        only) x the family's multiplier for the parameter of ``field_name``
-        (a series field such as ``lcc`` or ``precip3h``; None: no parameter).
+        family_weights x deterministic boost (deterministic runs only) x the
+        multiplier of the model (else of its family) for the parameter of
+        ``field_name`` (a series field such as ``lcc`` or ``precip3h``; None:
+        no parameter). ``interpolated_weight`` is applied by the hourly means.
         """
         family = self.family(model)
         factor = self.mean_family_weights.get(family, 1.0)
         if deterministic:
-            factor *= self.family_boosts.get(family, self.deterministic_boost)
+            factor *= self.deterministic_boost
         if field_name is not None:
             parameter = FIELD_PARAMETER.get(field_name, field_name)
-            factor *= self.mean_variable_weights.get(parameter, {}).get(family, 1.0)
+            by_key = self.mean_variable_weights.get(parameter, {})
+            factor *= by_key.get(model, by_key.get(family, 1.0))
         return factor
 
     @property
     def averaging_is_default(self) -> bool:
-        """True when the means use only ``deterministic_boost`` (no family factor)."""
+        """True when the means use no family or variable factor (all 1)."""
         return not _averaging_payload(self)
 
     @property
@@ -273,13 +283,10 @@ class ClusterConfig:
 
 
 def _averaging_payload(cfg: ClusterConfig) -> dict:
-    """Averaging settings that change something: factors of 1 (or a family
-    boost equal to the global one) are left out, so that declaring them
-    keeps the fingerprint, hence the Redis cache, unchanged."""
+    """means.yml factors that change something: factors of 1 are left out,
+    so that declaring them keeps the fingerprint, hence the cache, unchanged.
+    (deterministic_boost and interpolated_weight are in the payload already.)"""
     out: dict = {}
-    boosts = {f: v for f, v in sorted(cfg.family_boosts.items()) if v != cfg.deterministic_boost}
-    if boosts:
-        out["boosts"] = boosts
     families = {f: v for f, v in sorted(cfg.mean_family_weights.items()) if v != 1.0}
     if families:
         out["families"] = families
@@ -338,13 +345,14 @@ def _opt_int(value) -> int | None:
 
 def _check_keys(data, section: str, where: str | None = None) -> dict:
     """``data`` as a mapping whose keys are all allowed for ``section``."""
-    where = where or section or "weights.yml"
+    where = where or section or "clusters.yml"
     data = _check_keys_any(data, where)
     unknown = set(data) - _KEYS[section]
     if unknown:
         hint = ""
-        if section == "" and "deterministic_boost" in unknown:
-            hint = " (deterministic_boost moved to averaging.deterministic_boost)"
+        moved = {"deterministic_boost", "interpolated_weight", "averaging"} & unknown
+        if section in ("", "hourly") and moved:
+            hint = f" ({', '.join(sorted(moved))}: cluster means, now in means.yml)"
         raise ValueError(
             f"{where}: unknown key(s) {', '.join(sorted(map(str, unknown)))}{hint}; "
             f"allowed: {', '.join(sorted(_KEYS[section]))}"
@@ -352,41 +360,37 @@ def _check_keys(data, section: str, where: str | None = None) -> dict:
     return data
 
 
-def _averaging_kwargs(data) -> dict:
-    averaging = _check_keys(data, "averaging")
-    kwargs: dict = {"deterministic_boost": float(averaging.get("deterministic_boost", 3.0))}
-    boosts: dict[str, float] = {}
-    weights: dict[str, float] = {}
-    for family, v in _check_keys_any(averaging.get("families"), "averaging.families").items():
-        entry = _check_keys(v, "averaging.families.*", f"averaging.families.{family}")
-        if "weight" in entry:
-            weights[family] = float(entry["weight"])
-        if "deterministic_boost" in entry:
-            boosts[family] = float(entry["deterministic_boost"])
-    variables: dict[str, dict[str, float]] = {}
-    for var, by_family in _check_keys_any(
-        averaging.get("variables"), "averaging.variables"
-    ).items():
-        by_family = _check_keys_any(by_family, f"averaging.variables.{var}")
-        variables[var] = {f: float(v) for f, v in by_family.items()}
-    return kwargs | {
-        "family_boosts": boosts,
-        "mean_family_weights": weights,
-        "mean_variable_weights": variables,
-    }
-
-
 def _check_keys_any(data, where: str) -> dict:
     """A mapping with free keys (names of families, variables, models)."""
     if data is None:
         return {}
     if not isinstance(data, dict):
-        # ValueError like every other error of the file (callers catch it).
+        # ValueError like every other error of the files (callers catch it).
         raise ValueError(f"{where}: expected a mapping, got {type(data).__name__}")  # noqa: TRY004
     return data
 
 
-def from_dict(data: dict) -> ClusterConfig:
+def _means_kwargs(data) -> dict:
+    means = _check_keys(data, "means", "means.yml")
+    variables = {
+        var: {k: float(v) for k, v in _check_keys_any(by_key, f"variable_weights.{var}").items()}
+        for var, by_key in _check_keys_any(
+            means.get("variable_weights"), "variable_weights"
+        ).items()
+    }
+    return {
+        "deterministic_boost": float(means.get("deterministic_boost", 3.0)),
+        "interpolated_weight": float(means.get("interpolated_weight", 0.5)),
+        "mean_family_weights": {
+            f: float(v)
+            for f, v in _check_keys_any(means.get("family_weights"), "family_weights").items()
+        },
+        "mean_variable_weights": variables,
+    }
+
+
+def from_dict(data: dict, means: dict | None = None) -> ClusterConfig:
+    """Config from the contents of clusters.yml (``data``) and means.yml (``means``)."""
     data = _check_keys(data, "")
     decay = _check_keys(data.get("range_decay"), "range_decay")
     distance = _check_keys(data.get("distance"), "distance")
@@ -403,7 +407,6 @@ def from_dict(data: dict) -> ClusterConfig:
         "min_coverage": float(windows.get("min_coverage", 0.75)),
         "window_steps": tuple(int(x) for x in windows.get("steps", (3, 6))),
         "hourly_until_day": _opt_int(hourly.get("until_day", 1)),
-        "interpolated_weight": float(hourly.get("interpolated_weight", 0.5)),
         "timezone": str(hourly.get("timezone", "UTC")),
         "precip_transform": str(distance.get("precip_transform", "sqrt")),
         "centering": str(distance.get("centering", "none")),
@@ -412,7 +415,7 @@ def from_dict(data: dict) -> ClusterConfig:
         "central_std": _opt_float(tubing.get("central_std")),
         "central_radius": _opt_float(tubing.get("central_radius", 2.0)),
         "min_probability": float(tubing.get("min_probability", 0.05)),
-    } | _averaging_kwargs(data.get("averaging"))
+    } | _means_kwargs(means)
     if data.get("families"):
         kwargs["families"] = {
             name: (float(v.get("weight", 1.0)), tuple(v["models"]))
@@ -441,11 +444,23 @@ def from_dict(data: dict) -> ClusterConfig:
     return ClusterConfig(**kwargs)
 
 
-def load(path: Path | str | None = None) -> ClusterConfig:
-    """Parameters from ``path`` (default ``config/weights.yml``), defaults if absent."""
+def _read_yaml(p: Path) -> dict:
+    return yaml.safe_load(p.read_text()) or {}
+
+
+def load(path: Path | str | None = None, means: Path | str | None = None) -> ClusterConfig:
+    """Parameters from ``path`` (default ``config/clusters.yml``) and ``means``.
+
+    ``means`` defaults to ``means.yml`` next to ``path``; absent, the means
+    are neutral (boost 3, smoothed hourly values 0.5, every factor 1).
+    Without any file, the defaults of ``ClusterConfig``.
+    """
     p = Path(path) if path is not None else DEFAULT_PATH
     if not p.exists():
         if path is not None:
             raise FileNotFoundError(p)
         return ClusterConfig()
-    return from_dict(yaml.safe_load(p.read_text()) or {})
+    m = Path(means) if means is not None else p.with_name(MEANS_NAME)
+    if means is not None and not m.exists():
+        raise FileNotFoundError(m)
+    return from_dict(_read_yaml(p), _read_yaml(m) if m.exists() else None)

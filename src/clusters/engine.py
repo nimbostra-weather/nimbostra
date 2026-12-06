@@ -488,7 +488,7 @@ def mean_weights(
 
     Tubing weight (family weight x range factor / members of the family)
     times ``config.mean_factor``: family weight in the means, deterministic
-    boost, per-parameter family multiplier (``averaging`` in weights.yml).
+    boost, per-parameter multiplier (config/means.yml).
     Membership and probabilities never use these factors.
     """
     return np.array(
@@ -497,7 +497,7 @@ def mean_weights(
 
 
 def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[Member]) -> dict:
-    """Weighted mean series of one cluster (``averaging`` factors of weights.yml)."""
+    """Weighted mean series of one cluster (weights of config/means.yml)."""
     sub = [members[i] for i in idx]
     f = {k: v[idx] for k, v in a.fields.items()}
     in_cluster = sorted({m.model for m in sub})

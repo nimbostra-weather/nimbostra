@@ -180,10 +180,7 @@ def test_config_file_loads_and_fingerprint_changes(tmp_path):
     assert cfg.duplicates["ifs-ens"] == (0, "ifs")
     assert cfg.variables["precip3h"].scale == 1.0
     p = tmp_path / "w.yml"
-    p.write_text(
-        "families:\n  arpege: {weight: 2.0, models: [arpege, pearp]}\n"
-        "averaging: {deterministic_boost: 1.5}\n"
-    )
+    p.write_text("families:\n  arpege: {weight: 2.0, models: [arpege, pearp]}\n")
     other = config.load(p)
     assert other.family_weight("arpege") == 2.0 and other.family("ifs") == "ifs"
     assert other.family_weight("ifs") == 1.0  # not listed: own family, weight 1
@@ -352,46 +349,56 @@ def test_deterministic_boost_only_changes_means():
     assert tb > ta
 
 
-def test_averaging_defaults_keep_fingerprint(tmp_path):
-    """Neutral averaging factors (1, or a family boost equal to the global one)
-    keep the fingerprint, hence the cache key: results are unchanged."""
-    cfg = config.load()
-    assert cfg.averaging_is_default
-    p = tmp_path / "w.yml"
-    text = (
-        config.DEFAULT_PATH.read_text()
-        .replace(
-            "  families: {}\n  # Per",
-            "  families:\n    icon: {weight: 1.0, deterministic_boost: 3.0}\n  # Per",
-        )
-        .replace("  variables: {}\n", "  variables:\n    lcc: {icon: 1.0, arome: 1.0}\n")
+def test_means_file_is_read_next_to_clusters_file(tmp_path):
+    """means.yml sits next to clusters.yml; absent, the means are neutral and
+    the fingerprint is the one clusters.yml had alone (cache unchanged)."""
+    shipped = config.load()
+    assert shipped.mean_family_weights == {"arome": 3.0, "icon": 3.0, "arpege": 2.0, "ifs": 1.0}
+    assert shipped.mean_factor("icon-d2-eps", False, "lcc") == 9.0
+    assert shipped.mean_factor("arpege", True, "lcc") == 6.0  # 2 x boost 3
+    assert shipped.mean_factor("pearp", False, "t2m") == 2.0
+    clusters = tmp_path / "clusters.yml"
+    clusters.write_text(config.DEFAULT_PATH.read_text())
+    alone = config.load(clusters)
+    assert alone.averaging_is_default and alone.interpolated_weight == 0.5
+    assert alone.fingerprint != shipped.fingerprint
+    neutral = tmp_path / "means.yml"
+    neutral.write_text(
+        "deterministic_boost: 3.0\ninterpolated_weight: 0.5\n"
+        "family_weights: {arome: 1.0, icon: 1}\nvariable_weights: {lcc: {icon-d2: 1.0}}\n"
     )
-    p.write_text(text)
-    neutral = config.load(p)
-    assert neutral.mean_variable_weights == {"lcc": {"icon": 1.0, "arome": 1.0}}
-    assert neutral.fingerprint == cfg.fingerprint
+    assert config.load(clusters).fingerprint == alone.fingerprint
+    (tmp_path / "other.yml").write_text("family_weights: {ifs: 2.0}\n")
+    other = config.load(clusters, tmp_path / "other.yml")
+    assert other.fingerprint != alone.fingerprint
+    with pytest.raises(FileNotFoundError):
+        config.load(clusters, tmp_path / "missing.yml")
+
+
+def test_fingerprint_changes_with_any_means_weight():
+    cfg = config.load()
     for change in (
         {"mean_family_weights": {"icon": 0.5}},
-        {"family_boosts": {"arome": 2.0}},
         {"mean_variable_weights": {"lcc": {"icon": 2.0}}},
         {"deterministic_boost": 2.0},
+        {"interpolated_weight": 0.25},
     ):
         assert replace(cfg, **change, fingerprint="").fingerprint != cfg.fingerprint
 
 
-def test_mean_factor_combines_family_boost_and_parameter():
+def test_mean_factor_model_overrides_family():
     families = {"arome": (1.0, ("arome", "arome-pe")), "icon": (1.0, ("icon-d2", "icon-d2-eps"))}
     cfg = config.ClusterConfig(
         families=families,
         deterministic_boost=3.0,
-        family_boosts={"icon": 2.0},
         mean_family_weights={"icon": 0.5},
-        mean_variable_weights={"lcc": {"icon": 4.0}, "wind": {"arome": 2.0}},
+        mean_variable_weights={"lcc": {"icon": 4.0, "icon-d2": 2.0}, "wind": {"arome": 2.0}},
     )
     assert cfg.mean_factor("arome-pe", False) == 1.0
     assert cfg.mean_factor("arome", True, "t2m") == 3.0
-    assert cfg.mean_factor("icon-d2", True) == pytest.approx(0.5 * 2.0)
+    assert cfg.mean_factor("icon-d2", True, "t2m") == pytest.approx(0.5 * 3.0)
     assert cfg.mean_factor("icon-d2-eps", False, "lcc") == pytest.approx(0.5 * 4.0)
+    assert cfg.mean_factor("icon-d2", False, "lcc") == pytest.approx(0.5 * 2.0)  # model wins
     assert cfg.mean_factor("icon-d2-eps", False, "tcc") == pytest.approx(0.5)
     # u10 and v10 share the "wind" multiplier; a model in no family gets 1.
     assert cfg.mean_factor("arome-pe", False, "u10") == cfg.mean_factor("arome-pe", False, "v10")
@@ -400,25 +407,31 @@ def test_mean_factor_combines_family_boost_and_parameter():
 
 
 @pytest.mark.parametrize(
-    ("text", "message"),
+    ("clusters", "means", "message"),
     [
-        ("deterministic_boost: 3\n", "moved to averaging.deterministic_boost"),
-        ("averaging: {deterministic_boost: 0}\n", "must be > 0"),
-        ("averaging: {boost: 3}\n", "unknown key(s) boost"),
-        ("averaging: {families: {arome: {weight: 0}}}\n", "must be > 0"),
-        ("averaging: {families: {arome: {weigth: 2}}}\n", "unknown key(s) weigth"),
-        ("averaging: {families: {icone: {weight: 2}}}\n", "unknown family 'icone'"),
-        ("averaging: {variables: {lcc: {arome: -1}}}\n", "must be > 0"),
-        ("averaging: {variables: {clouds: {arome: 2}}}\n", "unknown parameter 'clouds'"),
-        ("averaging: {variables: {lcc: 2}}\n", "expected a mapping"),
-        ("tubing: {central_raduis: 2}\n", "unknown key(s) central_raduis"),
-        ("distance: {variables: {t2m: {weight: 1, scale: 2, unit: C}}}\n", "unknown key(s) unit"),
-        ("familles: {}\n", "unknown key(s) familles"),
+        ("deterministic_boost: 3\n", None, "now in means.yml"),
+        ("hourly: {interpolated_weight: 0.5}\n", None, "now in means.yml"),
+        ("averaging: {}\n", None, "now in means.yml"),
+        ("tubing: {central_raduis: 2}\n", None, "unknown key(s) central_raduis"),
+        ("distance: {variables: {t2m: {weight: 1, scale: 2, unit: C}}}\n", None, "key(s) unit"),
+        ("familles: {}\n", None, "unknown key(s) familles"),
+        ("", "deterministic_boost: 0\n", "must be > 0"),
+        ("", "boost: 3\n", "unknown key(s) boost"),
+        ("", "family_weights: {arome: 0}\n", "must be > 0"),
+        ("", "family_weights: {icone: 2}\n", "unknown family 'icone'"),
+        ("", "family_weights: {pearp: 2}\n", "unknown family 'pearp'"),
+        ("", "variable_weights: {lcc: {arome: -1}}\n", "must be > 0"),
+        ("", "variable_weights: {lcc: {icon-d3: 2}}\n", "unknown family or model 'icon-d3'"),
+        ("", "variable_weights: {clouds: {arome: 2}}\n", "unknown parameter 'clouds'"),
+        ("", "variable_weights: {lcc: 2}\n", "expected a mapping"),
+        ("", "interpolated_weight: 0\n", "interpolated_weight"),
     ],
 )
-def test_weights_file_strict_validation(tmp_path, text, message):
-    p = tmp_path / "w.yml"
-    p.write_text(text)
+def test_config_files_strict_validation(tmp_path, clusters, means, message):
+    p = tmp_path / "clusters.yml"
+    p.write_text(clusters)
+    if means is not None:
+        (tmp_path / "means.yml").write_text(means)
     with pytest.raises(ValueError, match=re.escape(message)):
         config.load(p)
 

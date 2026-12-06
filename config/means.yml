@@ -1,0 +1,32 @@
+# Weights of the cluster MEANS (the series shown for each cluster), shared by
+# every cluster engine (see docs/clusters.md, "Poids des moyennes").
+# They never change which members form a cluster nor its probability: the
+# tubing uses the family weights of clusters.yml (1 each, member = 1/N).
+#
+# In a mean, a member weighs:
+#   tubing weight (clusters.yml: family weight x range decay / members of the family)
+#   x family_weights[its family]                           (default 1)
+#   x deterministic_boost              (deterministic runs only, default 3)
+#   x variable_weights[parameter][its model, else its family]  (default 1)
+#   x interpolated_weight     (hourly values smoothed from a 3 h step only)
+# Every value must be > 0. Families are those of clusters.yml; models those
+# listed in its families. Parameters: t2m, precip (3 h and hourly amounts),
+# wind (speed and direction: u10 and v10 together), gust, lcc, tcc.
+# Without this file every factor is 1 (boost 3, interpolated_weight 0.5).
+
+# Weight of a deterministic run relative to one member of its family's
+# ensemble: at 3, AROME counts like 3 AROME-PE members (AROME-IFS too).
+deterministic_boost: 3.0
+
+# Weight, in the hourly means, of a value smoothed from a coarser step
+# relative to a native hourly value.
+interpolated_weight: 0.5
+
+# Share of each family in the means, all parameters (Lionel, 2026-12-06).
+family_weights: {arome: 3.0, icon: 3.0, arpege: 2.0, ifs: 1.0}
+
+# Per parameter, a multiplier per model or per family (a model's own value
+# wins over its family's). Multiplies family_weights: ICON lcc 3 x 3 = 9
+# against ARPEGE 2, i.e. 4.5 times (Lionel's expert weights, 2026-12-06).
+variable_weights:
+  lcc: {icon: 3.0}

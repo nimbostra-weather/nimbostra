@@ -33,12 +33,13 @@ Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
   cluster sur les modèles qui l'ont. Humidité, pression, rafales :
   stockées mais hors distance.
 - Poids : un poids par famille (déterministe + son ensemble,
-  config/weights.yml) ; dans le tubing, poids par membre = poids_famille /
+  config/clusters.yml) ; dans le tubing, poids par membre = poids_famille /
   membres de la famille (AROME 1/26, ARPEGE 1/36, IFS 1/51), avec
   décroissance en fin de portée. Moyennes de cluster seulement (jamais le
-  tubing ni les probabilités) : section `averaging` (deterministic_boost,
-  poids par famille, multiplicateur par paramètre et par famille), commune
-  à tous les moteurs de clusters, neutre par défaut.
+  tubing ni les probabilités) : config/means.yml, commun aux deux moteurs
+  (deterministic_boost 3, interpolated_weight, family_weights arome 3,
+  icon 3, arpege 2, ifs 1, variable_weights par modèle ou famille : lcc
+  icon 3).
 
 ## Conventions
 Code et commentaires en anglais, documentation en français.

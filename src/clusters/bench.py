@@ -135,25 +135,27 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         help="hours after the latest run start, e.g. 0:48 (repeatable; default 0:48)",
     )
-    parser.add_argument("--config", type=Path, default=None, help="weights.yml to use")
+    parser.add_argument(
+        "--config", type=Path, default=None, help="clusters.yml to use (means.yml next to it)"
+    )
     parser.add_argument(
         "--criterion",
         action="append",
         help="central cluster criterion to compare, e.g. fraction=0.5, std=0.5, radius=1 "
-        "(repeatable; default: the one of weights.yml)",
+        "(repeatable; default: the one of clusters.yml)",
     )
     parser.add_argument(
         "--centering",
         action="append",
         choices=("none", "family"),
         help="distance on raw values or on anomalies from each family's mean "
-        "(repeatable, combined with every --criterion; default: weights.yml)",
+        "(repeatable, combined with every --criterion; default: clusters.yml)",
     )
     parser.add_argument(
         "--weights",
         action="append",
         help="distance weights to compare, e.g. precip3h=1,lcc=1 (repeatable, combined "
-        "with the other options; unnamed variables keep weights.yml)",
+        "with the other options; unnamed variables keep clusters.yml)",
     )
     parser.add_argument(
         "--bias",

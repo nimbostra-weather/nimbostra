@@ -1,5 +1,7 @@
-# Multi-model clusters: weights and parameters (see docs/clusters.md).
-# Changing this file changes the clusters: its fingerprint is part of the cache key.
+# Multi-model clusters: who is in which cluster (see docs/clusters.md).
+# The weights of the cluster means are in means.yml, next to this file.
+# Changing either file changes the results: their fingerprint is part of the
+# cache key and of the ETag. Unknown keys are refused (typos included).
 
 # One weight per family: a deterministic model and its ensemble. In the
 # tubing, the deterministic run counts as one more member of its ensemble, so
@@ -15,31 +17,6 @@ families:
   # ICON-D2 + ICON-D2-EPS (20 members, 1/21 each): +48 h and part of France only;
   # outside its domain the family is simply absent from the tubing.
   icon: {weight: 1.0, models: [icon-d2, icon-d2-eps]}
-
-# Weights of the cluster MEANS (series shown for each cluster), applied after
-# the tubing: they never change which members form a cluster nor its
-# probability, only the mean values. Used by every cluster engine.
-# In a mean, a member weighs:
-#   tubing weight (family weight / members of the family, range decay)
-#   x averaging.families.<family>.weight                   (default 1)
-#   x deterministic_boost            (deterministic runs only, default 3)
-#   x averaging.variables.<parameter>.<family>             (default 1)
-# Every value must be > 0; families must be declared above; parameters:
-# t2m, precip (3 h and hourly), wind (speed and direction: u10 and v10),
-# gust, lcc, tcc. Factors of 1 change nothing, not even the cache key.
-averaging:
-  # Weight of a deterministic run relative to one member of its family's
-  # ensemble: at 3, AROME counts like 3 AROME-PE members (and AROME-IFS too).
-  deterministic_boost: 3.0
-  # Relative weight of the families in the means, and optionally a boost of
-  # their own. Example: ICON half as much as the others, its deterministic
-  # like 2 members:
-  #   icon: {weight: 0.5, deterministic_boost: 2.0}
-  families: {}
-  # Per parameter, a multiplier per family. Example: ICON is far better than
-  # AROME on low cloud (Lionel):
-  #   lcc: {icon: 2.0, arome: 0.5}
-  variables: {}
 
 # Weight decay at the end of a model's range: factor 1 until `start` (share of
 # the model's last lead time reached by the end of the window), then linear
@@ -68,13 +45,11 @@ windows:
 # Hourly series per cluster on the short range (the tubing stays 3-hourly
 # with every model): from the request time t0 to midnight local time at the
 # end of day J + until_day (1: today and tomorrow, 3-hourly from J+2;
-# 0: today only; null: none). A model without an
-# hourly step there (IFS, IFS-ENS, PEARP/ARPEGE precipitation after +48 h) is
-# smoothed from its 3 h values and weighs interpolated_weight times a native
-# hourly value in the cluster means.
+# 0: today only; null: none). A model without an hourly step there (IFS,
+# IFS-ENS, PEARP/ARPEGE precipitation after +48 h) is smoothed from its 3 h
+# values; its weight in the means is interpolated_weight in means.yml.
 hourly:
   until_day: 1
-  interpolated_weight: 0.5
   # Zone of the midnight limit. The API works in UTC; a request may give the
   # caller's zone (e.g. Europe/Paris for the web site) instead.
   timezone: UTC
