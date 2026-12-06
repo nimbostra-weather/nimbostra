@@ -7,6 +7,13 @@ From ``src``, with ``DATA_DIR`` in the environment or ``.env``::
         --points 30 --repeat 3 --window 0:48 --window 48:96
     python -m clusters.bench --models arome,arome-pe,icon-d2,icon-d2-eps,... \\
         --preset diag --repeat 0 --window 0:36 --bias
+    python -m clusters.bench --models arome,arpege,ifs,arome-pe,pearp,ifs-ens,... \\
+        --preset diag --repeat 0 --engine both
+
+``--engine synoptic`` (or ``both``) runs the synoptic engine of the
+``synoptic`` section of the config: day windows J-J+1, then one per day to J+7
+(``cluster_days``, as the API), with the box variables read once per point;
+``--window`` only applies to the surface engine.
 
 ``--point name=lat,lon`` (repeatable) or ``--preset diag`` (plains, valleys
 and summits inside the ICON-D2 domain, ``PRESETS``) replace Annecy and the
@@ -30,13 +37,13 @@ import statistics
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
 from clusters import config as cluster_config
-from clusters.engine import cluster_point, read_model, read_models
+from clusters.engine import box_plan, cluster_days, cluster_point, read_model, read_models
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from point.reader import RunStore
@@ -163,6 +170,13 @@ def main(argv: list[str] | None = None) -> int:
         help="print the mean of each model and each family's offset from the other "
         "families, per window and point, then their medians by kind of point",
     )
+    parser.add_argument(
+        "--engine",
+        choices=("surface", "synoptic", "both"),
+        default="surface",
+        help="surface: --window tubings of the fixed vector (default); synoptic: day "
+        "windows with the synoptic section's variables; both: each",
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--verbose", action="store_true", help="print every point's clusters")
     args = parser.parse_args(argv)
@@ -170,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     data_dir = Path(os.environ.get("DATA_DIR", "data/zarr"))
     base = cluster_config.load(args.config)
+    syn = cluster_config.load(args.config, engine="synoptic") if args.engine != "surface" else None
+    run_surface = args.engine != "synoptic"
     configs = [base.with_criterion(c) for c in args.criterion] if args.criterion else [base]
     if args.centering:
         configs = [c.with_centering(x) for c in configs for x in args.centering]
@@ -193,18 +209,22 @@ def main(argv: list[str] | None = None) -> int:
     read_total_warm: list[float] = []
     totals: list[float] = []
     steps: dict[str, list[float]] = {"align_ms": [], "cluster_ms": [], "summary_ms": []}
-    quality = {_label(cfg): Quality() for cfg in configs}
+    quality = {_label(cfg): Quality() for cfg in configs} if run_surface else {}
     bias = Bias()
     families = FamilyBias()
     for k, point in enumerate(points):
         lat, lon = point.lat, point.lon
         show = point.name in shown or args.verbose
+        box = None
+        if syn is not None:
+            now = _latest(stores) + timedelta(hours=1)
+            box = box_plan(lat, lon, syn, now)
         t0 = time.perf_counter()
-        reads, errors = read_models(stores, lat, lon)
+        reads, errors = read_models(stores, lat, lon, box)
         read_total_cold.append((time.perf_counter() - t0) * 1000)
         for _ in range(args.repeat):
             t0 = time.perf_counter()
-            reads, errors = read_models(stores, lat, lon)
+            reads, errors = read_models(stores, lat, lon, box)
             read_total_warm.append((time.perf_counter() - t0) * 1000)
             for r in reads:
                 alone[r.model].append(read_model(stores[r.model], lat, lon).read_ms)
@@ -214,7 +234,9 @@ def main(argv: list[str] | None = None) -> int:
         if not reads:
             continue
         latest = max(r.run for r in reads)
-        for cfg in configs:
+        if syn is not None:
+            _synoptic_point(reads, point, syn, dem, now, quality, show)
+        for cfg in configs if run_surface else ():
             for a, b in windows:
                 t0 = time.perf_counter()
                 try:
@@ -263,6 +285,63 @@ def main(argv: list[str] | None = None) -> int:
     for label, q in quality.items():
         print(f"{label:<26} {q}")
     return 0
+
+
+def _latest(stores) -> datetime:
+    """Most recent published run of the stores (the bench's request time - 1 h)."""
+    runs = []
+    for store in stores.values():
+        try:
+            runs.append(store.latest()[0])
+        except LookupError:
+            continue
+    if not runs:
+        raise SystemExit("no published run")
+    return max(runs)
+
+
+def _synoptic_point(reads, point: Point, cfg, dem, now, quality: dict, show: bool) -> None:
+    """Synoptic engine at one point: every day window, counted per window kind."""
+    try:
+        res = cluster_days(reads, point.lat, point.lon, cfg, dem=dem, now=now)
+    except ValueError as exc:
+        if show:
+            print(f"[{point.name}] synoptic: {exc}")
+        return
+    for w in res.body["windows"]:
+        days = w["days"]
+        label = f"synoptic J+{days[0]}" + (f"-J+{days[-1]}" if len(days) > 1 else "")
+        if "error" in w:
+            if show:
+                print(f"[{point.name}] {label}: {w['error']}")
+            continue
+        quality.setdefault(label, Quality()).add(w, cfg)
+        if show:
+            _print_synoptic(w, point, label)
+
+
+def _print_synoptic(w: dict, point: Point, label: str) -> None:
+    d = w["distance"]
+    print(
+        f"\n{point.name} ({point.kind}) {point.lat:.3f},{point.lon:.3f} {label} "
+        f"{w['window']['start']}..{w['window']['end']}  {w['members']} members, "
+        f"variables {d['variables']} dropped {d['dropped']}"
+    )
+    for m in w["excluded_models"]:
+        print(f"  excluded {m['model']}: {m['reason']}")
+    for i, c in enumerate(w["clusters"]):
+        mark = "*" if i == w["most_likely"] else " "
+        s = c["series"]
+        t = s["temperature"]["values"]
+        p = s["precipitation"]["values"]
+        msl = s.get("pressure_msl", {}).get("values") or [None]
+        lcc = s["cloud_l"]
+        bimodal = sum(lcc.get("bimodal", []))
+        print(
+            f" {mark}{c['kind']:<8} p={c['probability']:.2f} n={c['size']:<3} {c['by_model']}  "
+            f"T {t[0]}..{t[-1]}  pluie {sum(x or 0 for x in p):.1f} mm  "
+            f"mslp {msl[0]}..{msl[-1]}  lcc bimodale {bimodal}/{len(t)} pas"
+        )
 
 
 def _label(cfg) -> str:
@@ -531,7 +610,13 @@ class Quality:
                 self.alone[f] += 1
                 self.alone_p.setdefault(f, []).append(c["probability"])
         self.mixed.append(mixed)
-        kind = "dry" if "precip3h" in body["distance"]["dropped"] else "wet"
+        d = body["distance"]
+        if "precip3h" in d["dropped"]:
+            kind = "dry"
+        elif "precip3h" in d["variables"]:
+            kind = "wet"
+        else:
+            kind = "no-rain"  # synoptic windows without rain in the distance
         self.wet[kind] += 1
         self.wet[f"{kind}_clusters"] += len(body["clusters"])
         self.wet[f"{kind}_single"] += sum(
@@ -548,7 +633,7 @@ class Quality:
             + "".join(
                 f"{k}: {self.wet[k]} cases, {self.wet[k + '_clusters'] / self.wet[k]:.1f} "
                 f"clusters, single-model {self.wet[k + '_single']}/{self.wet[k + '_clusters']}; "
-                for k in ("wet", "dry")
+                for k in ("wet", "dry", "no-rain")
                 if self.wet[k]
             )
             + f"single-model clusters {self.single}/{self.seen}"

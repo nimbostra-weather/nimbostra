@@ -25,10 +25,10 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from clusters import align
-from clusters.config import ClusterConfig
+from clusters.config import BoxSpec, ClusterConfig, DistanceVariable
 from clusters.tubing import TubingResult, tubing
 from point import derived
-from point.reader import PointData, PointRequest, RunStore, read_many
+from point.reader import BoxRequest, PointData, PointRequest, RunStore, read_boxes, read_many
 
 # Stored variables the clusters read; each model has a subset.
 NEEDED = frozenset(
@@ -46,6 +46,7 @@ NEEDED = frozenset(
         "gust10",
         "gust_u10",
         "gust_v10",
+        "mslp",
     }
 )
 # Finest grid first: its orography is the target when no DEM nor altitude is given.
@@ -67,7 +68,12 @@ DISPLAY_UNITS = {
     "wind_gust": "m s-1",
     "cloud_l": "%",
     "cloud_total": "%",
+    "pressure_msl": "hPa",
 }
+# Cloud series of the synoptic engine: share of the weight under ``BIMODAL_LOW``
+# and above ``BIMODAL_HIGH`` (%), both at least ``BIMODAL_SHARE``: "bimodal"
+# (stratus or sun): the mean describes neither.
+BIMODAL_LOW, BIMODAL_HIGH, BIMODAL_SHARE = 20.0, 60.0, 0.25
 
 
 @dataclass
@@ -81,6 +87,8 @@ class ModelRead:
     series: dict[str, np.ndarray]
     orog: float | None
     read_ms: float = 0.0
+    # Box variables (``read_models`` with a ``BoxPlan``): (member, time, point).
+    box: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def ensemble(self) -> bool:
@@ -108,6 +116,57 @@ def _model_read(raw: PointData, read_ms: float) -> ModelRead:
         raw.static.get("orog"),
         read_ms,
     )
+
+
+@dataclass(frozen=True)
+class BoxPlan:
+    """What ``read_models`` reads on a box: target points, variables, and the
+    first valid time of a window that uses them (a run ending before cannot
+    enter such a window: its box is not read)."""
+
+    lats: np.ndarray
+    lons: np.ndarray
+    variables: tuple[str, ...]
+    after: datetime | None = None
+
+
+def box_grid(lat: float, lon: float, spec: BoxSpec) -> tuple[np.ndarray, np.ndarray]:
+    """Target points of the box: centred on the 1 degree tile of (lat, lon), so
+    that every point of a tile shares the box (and its clusters, when only box
+    variables are in the distance)."""
+    clat, clon = np.floor(lat) + 0.5, np.floor(lon) + 0.5
+    ny, nx = round(spec.half_lat / spec.grid), round(spec.half_lon / spec.grid)
+    lats = clat + spec.grid * np.arange(-ny, ny + 1)
+    lons = clon + spec.grid * np.arange(-nx, nx + 1)
+    return np.round(lats, 6), np.round(lons, 6)
+
+
+def box_plan(
+    lat: float,
+    lon: float,
+    config: ClusterConfig,
+    now: datetime,
+    tz: str | None = None,
+    until_day: int | None = None,
+) -> BoxPlan | None:
+    """Box to read for ``cluster_days`` at ``now``; None if no window uses one.
+
+    A run must last at least ``min_coverage`` of a day past the start of the
+    first window with a box variable, else it cannot enter it.
+    """
+    names = config.box_variables
+    if not names:
+        return None
+    after = None
+    for w in day_windows(now, config, tz, until_day):
+        if any(v.box and v.weight > 0 for v in config.variables_for(w.days).values()):
+            start = w.after or now
+            after = start + timedelta(hours=24 * config.min_coverage)
+            break
+    if after is None:
+        return None
+    lats, lons = box_grid(lat, lon, config.box)
+    return BoxPlan(lats, lons, tuple(sorted(names)), after)
 
 
 def read_model(store: RunStore, lat: float, lon: float) -> ModelRead:
@@ -239,6 +298,7 @@ def align_members(
     tz: str | None = None,
     step: int | None = None,
     hourly: bool = True,
+    variables: dict[str, DistanceVariable] | None = None,
 ) -> Aligned:
     """Members of every model covering the window, on its ``step``-hourly grid.
 
@@ -250,8 +310,14 @@ def align_members(
     time; default: one hour after the latest run) to the end of local day J+1
     (``hourly_times``). The default window lasts ``window_hours`` and at least
     covers those hours.
+
+    Box variables of ``variables`` (default ``config.variables``) come from each
+    read's ``box``, flattened to (member, point x time); a model without them
+    is excluded from the window (an ICON grid, or a run too short to be read).
     """
     step = step or config.step_hours
+    variables = config.variables if variables is None else variables
+    box_names = sorted(n for n, v in variables.items() if v.box and v.weight > 0)
     latest = max(r.run for r in reads)
     if start is None:
         start = latest + timedelta(hours=step)
@@ -275,8 +341,20 @@ def align_members(
     providers: dict[str, set[str]] = {}
     models, excluded = [], []
     for r in reads:
+        if r.model in used_models and (lacking := [n for n in box_names if n not in r.box]):
+            used_models.discard(r.model)
+            excluded.append(
+                {
+                    "model": r.model,
+                    "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "coverage": round(covered[r.model], 3),
+                    "reason": f"no {', '.join(lacking)} on the box",
+                }
+            )
+    for r in reads:
         if r.model not in used_models:
-            excluded.append(_excluded(r, covered[r.model], config))
+            if not any(e["model"] == r.model for e in excluded):
+                excluded.append(_excluded(r, covered[r.model], config))
             continue
         keep = np.ones(len(r.members), dtype=bool)
         dropped = []
@@ -306,6 +384,10 @@ def align_members(
         )
         g = align.gust(s)
         fields["gust"] = None if g is None else align.window_max(g, r.times, grid, step)
+        p = s.get("mslp")
+        fields["mslp_point"] = None if p is None else align.instant(p, r.times, grid)
+        for name in box_names:
+            fields[name] = _box_field(r.box[name][keep], r.times, grid)
         for name, values in fields.items():
             if values is None:
                 values = np.full((n, len(grid)), np.nan)
@@ -347,6 +429,14 @@ def align_members(
             {k: np.concatenate(v, axis=0) for k, v in h_native.items()},
         )
     return Aligned(grid, members, stacked, providers, models, excluded, hourly)
+
+
+def _box_field(values: np.ndarray, times: list[datetime], grid: list[datetime]) -> np.ndarray:
+    """(member, time, point) on the window's grid, flattened to (member, point x step)."""
+    m, _, p = values.shape
+    flat = np.transpose(values, (0, 2, 1)).reshape(m * p, -1)
+    out = align.instant(flat, times, grid)
+    return out.reshape(m, p * len(grid))
 
 
 def _family_weights(members: list[Member], models: list[dict], config: ClusterConfig) -> None:
@@ -401,7 +491,9 @@ class Features:
     entries: int
 
 
-def features(a: Aligned, config: ClusterConfig) -> Features:
+def features(
+    a: Aligned, config: ClusterConfig, variables: dict[str, DistanceVariable] | None = None
+) -> Features:
     """Normalised member vectors, such that the squared distance between two members is
 
         sum over variables of  weight * mean over valid steps of (difference / scale)^2
@@ -413,12 +505,20 @@ def features(a: Aligned, config: ClusterConfig) -> Features:
 
     A distance variable missing from one model is dropped (the vector must be
     the same for every member, no imputation). A (variable, time) entry where a
-    member has NaN is dropped for every member.
+    member has NaN is dropped for every member. A box variable's entries are
+    (point, step) pairs: the mean runs over the box and the window alike.
+
+    ``variables`` defaults to ``config.variables``. With none left, ``x`` has no
+    column (the caller decides: one cluster, or an error).
     """
     model_names = {m["model"] for m in a.models}
     blocks, names, dropped = [], [], {}
-    for name, spec in config.variables.items():
+    variables = config.variables if variables is None else variables
+    for name, spec in variables.items():
         if spec.weight == 0:
+            continue
+        if name not in a.fields:
+            dropped[name] = "not available to the clusters"
             continue
         missing = model_names - a.providers.get(name, set())
         if missing:
@@ -443,7 +543,7 @@ def features(a: Aligned, config: ClusterConfig) -> Features:
         blocks.append(values[:, valid] / spec.scale * np.sqrt(spec.weight / n))
         names.append(name)
     if not blocks:
-        raise ValueError("no distance variable available for every model")
+        return Features(np.zeros((len(a.members), 0)), names, dropped, 0)
     x = np.concatenate(blocks, axis=1)
     if config.centering == "family":
         x = center_by_family(x, a.members, config)
@@ -496,6 +596,52 @@ def mean_weights(
     )
 
 
+def weighted_quantiles(values: np.ndarray, w: np.ndarray, qs: tuple[float, ...]) -> np.ndarray:
+    """Weighted quantiles per column of ``values`` (member, time), NaN ignored:
+    (len(qs), time). The value whose cumulative weight first reaches q."""
+    out = np.full((len(qs), values.shape[1]), np.nan)
+    for t in range(values.shape[1]):
+        col = values[:, t]
+        ok = ~np.isnan(col)
+        if not ok.any():
+            continue
+        order = np.argsort(col[ok], kind="stable")
+        v, ww = col[ok][order], w[ok][order]
+        cum = np.cumsum(ww) / ww.sum()
+        for k, q in enumerate(qs):
+            out[k, t] = v[min(int(np.searchsorted(cum, q - 1e-12)), v.size - 1)]
+    return out
+
+
+def spread_entry(values: np.ndarray, w: np.ndarray) -> dict:
+    """p10, p50 and p90 of the members of a cluster, per time."""
+    q = weighted_quantiles(values, w, (0.1, 0.5, 0.9))
+    return {"p10": _round(q[0]), "p50": _round(q[1]), "p90": _round(q[2])}
+
+
+def cloud_modes(values: np.ndarray, w: np.ndarray) -> dict:
+    """Per time: weight share above 50 % and the ``bimodal`` flag (a share at
+    least ``BIMODAL_SHARE`` under ``BIMODAL_LOW`` and another above
+    ``BIMODAL_HIGH``): stratus or sun, the mean describes neither."""
+    ok = ~np.isnan(values)
+    ww = np.where(ok, w[:, None], 0.0)
+    den = ww.sum(axis=0)
+
+    def share(mask: np.ndarray) -> np.ndarray:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(den > 0, (ww * mask).sum(axis=0) / den, np.nan)
+
+    v = np.where(ok, values, np.nan)
+    with np.errstate(invalid="ignore"):
+        low, high = share(v < BIMODAL_LOW), share(v > BIMODAL_HIGH)
+        above = share(v > 50.0)
+    bimodal = (low >= BIMODAL_SHARE) & (high >= BIMODAL_SHARE)
+    return {
+        "prob_above_50": _round(above, 2),
+        "bimodal": [bool(b) for b in bimodal],
+    }
+
+
 def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[Member]) -> dict:
     """Weighted mean series of one cluster (weights of config/means.yml)."""
     sub = [members[i] for i in idx]
@@ -507,23 +653,30 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
         values = f[source] if values is None else values
         return _weighted_nanmean(values, mean_weights(sub, config, source))
 
-    def put(name: str, values: np.ndarray, source: str) -> None:
+    def put(name: str, values: np.ndarray, source: str, raw: np.ndarray | None = None) -> None:
         provided = sorted(set(in_cluster) & a.providers.get(source, set()))
         entry = {"units": DISPLAY_UNITS[name], "values": _round(values)}
+        if config.spread and raw is not None and len(idx) > 1:
+            w = mean_weights(sub, config, source)
+            entry["spread"] = spread_entry(raw, w)
+            if name.startswith("cloud_"):
+                entry |= cloud_modes(raw, w)
         if len(provided) < len(in_cluster):
             entry["provided_by"] = f"fournie par {len(provided)} modèles sur {len(in_cluster)}"
             entry["models"] = provided
         series[name] = entry
 
-    put("temperature", mean("t2m"), "t2m")
-    put("precipitation", mean("precip3h"), "precip3h")
+    put("temperature", mean("t2m"), "t2m", f["t2m"])
+    put("precipitation", mean("precip3h"), "precip3h", f["precip3h"])
     speed = derived.wind_speed(f["u10"], f["v10"])
-    put("wind_speed", mean("u10", speed), "u10")
+    put("wind_speed", mean("u10", speed), "u10", speed)
     u, v = mean("u10"), mean("v10")
     put("wind_direction", derived.wind_direction(u, v), "u10")
-    put("wind_gust", mean("gust"), "gust")
-    put("cloud_l", mean("lcc"), "lcc")
-    put("cloud_total", mean("tcc"), "tcc")
+    put("wind_gust", mean("gust"), "gust", f["gust"])
+    put("cloud_l", mean("lcc"), "lcc", f["lcc"])
+    put("cloud_total", mean("tcc"), "tcc", f["tcc"])
+    if config.engine == "synoptic":
+        put("pressure_msl", mean("mslp_point"), "mslp_point")
     by_model: dict[str, int] = {}
     for i in idx:
         by_model[members[i].model] = by_model.get(members[i].model, 0) + 1
@@ -640,25 +793,46 @@ def cluster_point(
     tz: str | None = None,
     step: int | None = None,
     hourly: bool = True,
+    variables: dict[str, DistanceVariable] | None = None,
 ) -> ClusterResult:
-    """One window: tubing and cluster summaries (``cluster_days`` for the API)."""
+    """One window: tubing and cluster summaries (``cluster_days`` for the API).
+
+    ``variables``: the window's distance variables (default ``config.variables``).
+    With none usable (rain only, dry everywhere), ``config.single_when_empty``
+    gives one cluster of every member; otherwise ``ValueError``.
+    """
     timing: dict[str, float] = {}
     t0 = time.perf_counter()
     target, source = target_elevation(reads, lat, lon, elevation=elevation, dem=dem)
     a = align_members(
-        reads, config, target, start=start, end=end, now=now, tz=tz, step=step, hourly=hourly
+        reads,
+        config,
+        target,
+        start=start,
+        end=end,
+        now=now,
+        tz=tz,
+        step=step,
+        hourly=hourly,
+        variables=variables,
     )
     t1 = time.perf_counter()
     timing["align_ms"] = (t1 - t0) * 1000
-    feats = features(a, config)
+    feats = features(a, config, variables)
     w = np.array([m.weight for m in a.members])
-    tb = tubing(
-        feats.x,
-        w,
-        fraction=config.central_variance_fraction,
-        max_std=config.central_std,
-        radius=config.central_radius,
-    )
+    if feats.x.shape[1] == 0:
+        if not config.single_when_empty:
+            raise ValueError("no distance variable available for every model")
+        n = len(a.members)
+        tb = TubingResult(np.zeros(0), np.zeros(n), 0.0, 0.0, np.arange(n))
+    else:
+        tb = tubing(
+            feats.x,
+            w,
+            fraction=config.central_variance_fraction,
+            max_std=config.central_std,
+            radius=config.central_radius,
+        )
     t2 = time.perf_counter()
     timing["cluster_ms"] = (t2 - t1) * 1000
     central_share, tube_shares = tb.shares(w)
@@ -737,6 +911,10 @@ def cluster_point(
         "most_likely": order[0],
         "config": config.fingerprint,
     }
+    if config.engine != "surface":
+        body["engine"] = config.engine
+        if not feats.variables:
+            body["distance"]["single"] = "no distance variable left: one cluster"
     return ClusterResult(body, tb, timing, a, target)
 
 
@@ -839,6 +1017,7 @@ def cluster_days(
                 tz=tz,
                 step=step,
                 hourly=first,
+                variables=config.variables_for(w.days),
             )
         except ValueError as exc:
             errors.append(str(exc))
@@ -876,6 +1055,8 @@ def cluster_days(
         "windows": windows,
         "config": config.fingerprint,
     }
+    if config.engine != "surface":
+        out["engine"] = config.engine
     return DaysResult(out, results, timing)
 
 
@@ -898,7 +1079,7 @@ def _window_step(
 
 
 def read_models(
-    stores: Mapping[str, RunStore], lat: float, lon: float
+    stores: Mapping[str, RunStore], lat: float, lon: float, box: BoxPlan | None = None
 ) -> tuple[list[ModelRead], dict[str, Exception]]:
     """Read every model; a model without run or outside its grid is reported, not fatal.
 
@@ -906,6 +1087,10 @@ def read_models(
     event loop (``point.reader.read_many``): the file reads and decompressions
     overlap. Python threads gave no gain, Zarr serialising them on its loop.
     ``read_ms`` of each read is then the time of the whole pass.
+
+    With ``box``, a second pass reads its variables on the box for every model
+    whose run lasts past ``box.after`` (``ModelRead.box``); a model whose box
+    cannot be read (ICON grid) simply has none.
     """
     t0 = time.perf_counter()
     requests, names, errors = [], [], {}
@@ -916,13 +1101,28 @@ def read_models(
         except (LookupError, ValueError) as exc:  # NoRun
             errors[name] = exc
     results = read_many(requests)
+    by_name = dict(zip(names, requests, strict=True))
+    box_reqs = []
+    if box is not None:
+        for name, res in zip(names, results, strict=True):
+            if isinstance(res, Exception) or (box.after is not None and res.times[-1] < box.after):
+                continue
+            req = by_name[name]
+            box_reqs.append(
+                BoxRequest(req.source, name, req.run, box.lats, box.lons, box.variables)
+            )
+    boxes = {b.model: b for b in read_boxes(box_reqs) if not isinstance(b, Exception)}
     read_ms = (time.perf_counter() - t0) * 1000
     reads = []
     for name, res in zip(names, results, strict=True):
         if isinstance(res, Exception):  # OutOfDomain
             errors[name] = res
-        else:
-            reads.append(_model_read(res, read_ms))
+            continue
+        r = _model_read(res, read_ms)
+        b = boxes.get(name)
+        if b is not None:
+            r.box = {k: np.asarray(v, dtype=float) for k, v in b.series.items()}
+        reads.append(r)
     return reads, errors
 
 
