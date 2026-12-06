@@ -76,7 +76,7 @@ calcul par point mesurés sur le serveur (banc du 2026-12-04).
 - `until_day` (0 à 7) : dernier jour local calculé, 7 par défaut
   (`windows.until_day`). `until_day=1` : la première fenêtre seule.
 
-Paramètres du calcul (fichier `config/weights.yml`, empreinte dans
+Paramètres du calcul (fichiers `config/clusters.yml` et `config/means.yml`, empreinte dans
 `config`) : **un tubing par fenêtre**, J-J+1 puis un par jour local jusqu'à
 J+7 ; dans chaque fenêtre, tous les modèles qui en couvrent au moins 75 %,
 au pas de 3 h (6 h quand seuls IFS/IFS-ENS au-delà de +144 h restent) ; rayon absolu
@@ -187,6 +187,6 @@ partir du run et des paramètres seulement, jamais du corps : le `timing`, qui
 change à chaque appel, ne le modifie donc pas. Le `304` est renvoyé avant toute
 lecture Zarr, sans corps ni `Server-Timing`. Pour `/v1/clusters/point`,
 l'`ETag` dépend aussi du run de chaque modèle, de l'empreinte de
-`config/weights.yml` et de la première heure de la série horaire : il change
+`config/clusters.yml` et `config/means.yml` et de la première heure de la série horaire : il change
 à chaque heure pleine. Pas de Redis à ce stade (lecture d'un point en
 ~20 ms, clusters en moins de 0,1 s).

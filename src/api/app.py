@@ -148,7 +148,7 @@ class Settings:
     models: tuple[str, ...] = ("arome",)
     dem: ElevationSource | None = None
     stores: dict[str, RunStore] = field(default_factory=dict)
-    # Cluster parameters (config/weights.yml), loaded once at start-up.
+    # Cluster parameters (config/clusters.yml + means.yml), loaded once at start-up.
     clusters: ClusterConfig | None = None
     # Request time of the clusters' hourly series; replaced in tests.
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
@@ -264,7 +264,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/v1/openapi.json",
     )
     if settings.clusters is None:
-        # Fails at start-up, not on the first request, if weights.yml is invalid.
+        # Fails at start-up, not on the first request, if a config file is invalid.
         settings.clusters = cluster_config.load()
     app.state.settings = settings
 
@@ -466,7 +466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ge=0,
                 le=7,
                 description="Dernier jour local calculé (0 = aujourd'hui, défaut "
-                "windows.until_day de config/weights.yml, 7)",
+                "windows.until_day de config/clusters.yml, 7)",
             ),
         ] = None,
     ) -> Response:

@@ -7,7 +7,7 @@ par la même chaîne qu'AROME et ARPEGE : `ingest.mf_paquets_fetch` puis
 et l'API sont communes (`/v1/forecast/point?model=arome-ifs`).
 
 Dans les clusters, AROME-IFS appartient à la famille AROME comme second
-déterministe (`config/weights.yml`, voir `docs/clusters.md`).
+déterministe (`config/clusters.yml`, voir `docs/clusters.md`).
 
 ## Abonnement
 

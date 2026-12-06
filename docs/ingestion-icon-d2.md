@@ -9,7 +9,7 @@ La lecture d'un point sur la grille native est décrite dans
 à `NIMBOSTRA_MODELS` : l'API le sert (`/v1/raw/icon-d2/point`,
 `/v1/forecast/point?model=icon-d2`), `/v1/health` le surveille (alerte au-delà
 de 12 h, 8 runs par jour) et les clusters le prennent dans la famille
-`icon` de `config/weights.yml`. Unités systemd : `nimbostra-icon-d2.service`
+`icon` de `config/clusters.yml`. Unités systemd : `nimbostra-icon-d2.service`
 et `.timer` (`docs/exploitation.md`).
 
 ## Source
