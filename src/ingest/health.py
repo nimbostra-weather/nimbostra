@@ -57,6 +57,9 @@ MIN_MAX_AGE_HOURS = {
     "arome-pe": 26.0,
     "pearp": 24.0,
     "arome-ifs": 16.0,
+    # GEFS: +204 h published ~5 h 10 after the run time (12z of 2026-12-06),
+    # then ~10 min of download and ~5 min of conversion, 4 runs a day.
+    "gefs": 14.0,
 }
 
 

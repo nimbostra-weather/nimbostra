@@ -1,4 +1,4 @@
-"""Download client for NOAA open data (GFS), staged like an API Paquets run.
+"""Download client for NOAA open data (GFS, GEFS), staged like an API Paquets run.
 
 Facts this module relies on (listings and ``.idx`` files of the run 2026-12-06
 12z, NOAA Open Data Dissemination pages on the AWS registry, SCN 21-32 for
@@ -35,7 +35,7 @@ import logging
 import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -52,7 +52,17 @@ GFS_SOURCES = {
 }
 DEFAULT_SOURCES = ("aws", "google")
 
-Kind = Literal["instant", "accum", "static"]
+GEFS_SOURCES = {
+    "aws": "https://noaa-gefs-pds.s3.amazonaws.com",
+    "google": "https://storage.googleapis.com/gfs-ensemble-forecast-system",
+}
+GFS_PATH = "gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.0p25.f{step:03d}"
+
+# accum: since the run start (GFS); bucket_accum / bucket_mean: total or time
+# mean since the start of the current 6 h bucket (GEFS: 0-3 at +3 h, 0-6 at
+# +6 h, 6-9 at +9 h...); static: at +0 h only.
+Kind = Literal["instant", "accum", "bucket_accum", "bucket_mean", "static"]
+BUCKET_HOURS = 6
 
 
 @dataclass(frozen=True)
@@ -76,6 +86,12 @@ class IdxField:
         at +24 h, ``0-5 day acc fcst`` at +120 h (instantaneous fields stay in
         hours: ``24 hour fcst``).
         """
+        if self.kind in ("bucket_accum", "bucket_mean"):
+            if step == 0:
+                return ()
+            start = (step - 1) // BUCKET_HOURS * BUCKET_HOURS
+            what = "acc" if self.kind == "bucket_accum" else "ave"
+            return (f"{start}-{step} hour {what} fcst",)
         if self.kind == "accum":
             if step == 0:
                 return ()
@@ -97,6 +113,8 @@ class NoaaModel:
     grid: str
     fields: tuple[IdxField, ...]
     sources: dict[str, str]
+    # File path under the source root, formatted with ``run`` and ``step``.
+    path: str = GFS_PATH
     run_hours: tuple[int, ...] = (0, 6, 12, 18)
     max_lead_hours: int = 204
     hourly_until: int = 120
@@ -108,6 +126,8 @@ class NoaaModel:
     extra: tuple = ()
     source_label: str = "NOAA open data (NODD)"
     stream: str = "gfs"  # in log lines
+    # Files fetched in parallel (``OpenDataClient.download_run``).
+    file_workers: int = 1
 
     def steps(self, run: datetime) -> list[int]:
         """Lead times (hours) up to ``max_lead_hours``."""
@@ -117,7 +137,7 @@ class NoaaModel:
         return steps
 
     def file_url(self, base: str, run: datetime, step: int) -> str:
-        return f"{base}/gfs.{run:%Y%m%d}/{run:%H}/atmos/gfs.t{run:%H}z.pgrb2.0p25.f{step:03d}"
+        return f"{base}/{self.path.format(run=run, step=step)}"
 
     def index_url(self, base: str, run: datetime, step: int) -> str:
         return self.file_url(base, run, step) + ".idx"
@@ -151,7 +171,70 @@ GFS_FIELDS = (
     IdxField("HGT", "surface", "static"),
 )
 GFS_025 = NoaaModel(name="gfs", grid="0.25", fields=GFS_FIELDS, sources=GFS_SOURCES)
-MODELS = {m.name: m for m in (GFS_025,)}
+
+# GEFS: one file per member and lead time (``gec00`` control, number 0 in
+# the GRIB, ``gep01``..``gep30``), 3-hourly up to +240 h. Surface fields from
+# ``pgrb2sp25`` (0.25°); the low cloud cover only exists in ``pgrb2bp5``
+# (0.5°), as a time mean over the 6 h bucket like the total cloud cover and
+# the precipitation (checked on 2026-12-06 12z). Neither cover exists at +0 h.
+# ``HGT:500 mb`` (``pgrb2ap5``) is not fetched until the pressure group exists.
+GEFS_MEMBERS = 31
+GEFS_SP_FIELDS = (
+    IdxField("TMP", "2 m above ground"),
+    IdxField("RH", "2 m above ground"),
+    IdxField("UGRD", "10 m above ground"),
+    IdxField("VGRD", "10 m above ground"),
+    IdxField("GUST", "surface", optional=True),
+    IdxField("PRMSL", "mean sea level", optional=True),
+    IdxField("PRES", "surface", optional=True),
+    IdxField("APCP", "surface", "bucket_accum"),
+    IdxField("TCDC", "entire atmosphere", "bucket_mean", optional=True),
+    IdxField("HGT", "surface", "static"),
+)
+GEFS_LCC_FIELDS = (IdxField("TCDC", "low cloud layer", "bucket_mean"),)
+
+
+def _member_tag(member: int) -> str:
+    return "gec00" if member == 0 else f"gep{member:02d}"
+
+
+def gefs_parts(members: int = GEFS_MEMBERS) -> tuple[NoaaModel, ...]:
+    """One part per member and product: surface (0.25°) then low cloud (0.5°)."""
+    parts = []
+    for product, fields, grid, path in (
+        ("sp", GEFS_SP_FIELDS, "0.25", "pgrb2sp25/{tag}.t{{run:%H}}z.pgrb2s.0p25.f{{step:03d}}"),
+        ("lc", GEFS_LCC_FIELDS, "0.5", "pgrb2bp5/{tag}.t{{run:%H}}z.pgrb2b.0p50.f{{step:03d}}"),
+    ):
+        for m in range(members):
+            tag = _member_tag(m)
+            parts.append(
+                NoaaModel(
+                    name="gefs",
+                    grid=grid,
+                    fields=fields,
+                    sources=GEFS_SOURCES,
+                    path="gefs.{run:%Y%m%d}/{run:%H}/atmos/" + path.format(tag=tag),
+                    hourly_until=0,
+                    package=f"{product}{m:02d}",
+                    stream=f"gefs {tag} {product}",
+                )
+            )
+    return tuple(parts)
+
+
+def gefs_model(members: int = GEFS_MEMBERS) -> NoaaModel:
+    """GEFS as one model: the first part (control surface file) plus the others in ``extra``.
+
+    ~26 000 range requests per run (~13 GB): 8 files at a time, 50 req/s.
+    """
+    first, *rest = gefs_parts(members)
+    return replace(
+        first, grid="0.25", extra=tuple(rest), rate_per_second=50.0, workers=4, file_workers=8
+    )
+
+
+GEFS_025 = gefs_model()
+MODELS = {m.name: m for m in (GFS_025, GEFS_025)}
 
 
 # --------------------------------------------------------------------------- index

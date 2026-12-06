@@ -511,22 +511,40 @@ class OpenDataClient:
         self.lacking = {}
         steps = self.model.steps(run)
         parts = (self.model, *self.model.extra)
+        jobs = []
+        for step in steps:
+            for part in parts:
+                dest = stage.path / part.package / f"{step_label(step)}.grib2"
+                if dest.exists():
+                    report.skipped += 1
+                else:
+                    jobs.append((step, part, dest))
+        lock = threading.Lock()
+
+        def run_job(job: tuple[int, OpenDataModel, Path]) -> None:
+            step, part, dest = job
+            try:
+                n, size = self.fetch_step(run, step, dest, part)
+            except OpenDataError as exc:
+                with lock:
+                    report.failed.append((step, str(exc)))
+                logger.error("%s +%dh %s: %s", format_run(run), step, part.package, exc)
+                return
+            with lock:
+                report.fetched += 1
+                report.messages += n
+                report.bytes_fetched += size
+
         try:
-            for step in steps:
-                for part in parts:
-                    dest = stage.path / part.package / f"{step_label(step)}.grib2"
-                    if dest.exists():
-                        report.skipped += 1
-                        continue
-                    try:
-                        n, size = self.fetch_step(run, step, dest, part)
-                    except OpenDataError as exc:
-                        report.failed.append((step, str(exc)))
-                        logger.error("%s +%dh: %s", format_run(run), step, exc)
-                        continue
-                    report.fetched += 1
-                    report.messages += n
-                    report.bytes_fetched += size
+            # Files in parallel too when a model has many small ones (one per
+            # ensemble member: GEFS); one at a time otherwise.
+            file_workers = getattr(self.model, "file_workers", 1)
+            if file_workers > 1:
+                with ThreadPoolExecutor(file_workers) as pool:
+                    list(pool.map(run_job, jobs))
+            else:
+                for job in jobs:
+                    run_job(job)
         finally:
             report.http_calls = self.http_calls - calls0
             report.throttled = self.throttled - throttled0

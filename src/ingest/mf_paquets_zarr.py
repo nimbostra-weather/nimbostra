@@ -1,4 +1,4 @@
-"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°, PEARP; ECMWF IFS; NOAA GFS) into Zarr.
+"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°, PEARP; ECMWF IFS; NOAA GFS, GEFS) into Zarr.
 
 Input: a complete staging directory written by ``ingest.meteofrance_paquets``
 (``<raw>/<run tag>/<package>/<time>.grib2`` plus ``manifest.json``). Each file
@@ -70,7 +70,7 @@ LATEST = "latest.json"
 CONSTANTS_PACKAGE = "constants"
 _STORE = re.compile(r"^(\d{8}T\d{2}Z)\.zarr$")
 
-Kind = Literal["instant", "max", "accum", "static"]
+Kind = Literal["instant", "max", "accum", "mean", "static"]
 
 
 # --------------------------------------------------------------------------- variables
@@ -90,6 +90,12 @@ class VarSpec:
     # GRIB unit assumed when eccodes does not know the parameter (``units`` is
     # "unknown"), e.g. the AROME-IFS total cloud cover (WMO 0/6/1, in %).
     units_if_unknown: str | None = None
+    # Accumulations ("accum") and time means ("mean") that restart every
+    # ``bucket_hours`` (GEFS: 6 h buckets) instead of covering the whole run.
+    bucket_hours: int | None = None
+    # A coarser grid than the rest of the run (GEFS low cloud cover at 0.5°):
+    # interpolated bilinearly onto the run grid instead of refused.
+    regrid: bool = False
 
     def grib_units(self, meta_units: str) -> str:
         if self.units_if_unknown and meta_units in ("unknown", ""):
@@ -322,6 +328,59 @@ GFS_VARIABLES: tuple[VarSpec, ...] = (
 )
 GFS_REQUIRED = frozenset({"t2m", "u10", "v10", "precip_total", "orog"})
 
+# NOAA GEFS (``ingest.noaa_opendata``, 31 members: 0 control, 1-30
+# perturbed), names checked on the real files of 2026-12-06 12z: surface
+# fields at 0.25°; the precipitation and both cloud covers are a total or a
+# time mean over the current 6 h bucket, turned into 3 h values; the low cloud
+# cover (``tcc`` on ``lowCloudLayer`` for eccodes) is at 0.5°, interpolated
+# onto the 0.25° grid. No cloud cover at +0 h.
+GEFS_VARIABLES: tuple[VarSpec, ...] = (
+    VarSpec("t2m", ("2t",), "degC", "instant", "heightAboveGround", 2, "2 m temperature"),
+    VarSpec("r2", ("2r",), "%", "instant", "heightAboveGround", 2, "2 m relative humidity"),
+    VarSpec("u10", ("10u",), "m s-1", "instant", "heightAboveGround", 10, "10 m eastward wind"),
+    VarSpec("v10", ("10v",), "m s-1", "instant", "heightAboveGround", 10, "10 m northward wind"),
+    VarSpec(
+        "gust10",
+        ("gust",),
+        "m s-1",
+        "instant",
+        "surface",
+        description="instantaneous wind gust at the lead time (not a maximum over the step)",
+    ),
+    VarSpec(
+        "precip_total",
+        ("tp",),
+        "mm",
+        "accum",
+        description="total precipitation per step",
+        bucket_hours=6,
+    ),
+    VarSpec(
+        "tcc",
+        ("tcc",),
+        "%",
+        "mean",
+        "atmosphere",
+        description="total cloud cover, mean over the step",
+        bucket_hours=6,
+    ),
+    VarSpec(
+        "lcc",
+        ("tcc", "lcc"),
+        "%",
+        "mean",
+        "lowCloudLayer",
+        description="low cloud cover, mean over the step (0.5° source grid)",
+        bucket_hours=6,
+        regrid=True,
+    ),
+    VarSpec("sp", ("sp",), "hPa", type_of_level="surface", description="surface pressure"),
+    VarSpec("mslp", ("prmsl",), "hPa", description="mean sea level pressure"),
+    VarSpec(
+        "orog", ("orog",), "m", "static", type_of_level="surface", description="model orography"
+    ),
+)
+
 # PEARP (ARPEGE ensemble, EURAT01 0.1°) files staged by ``ingest.pearp``: only
 # the 16 fields of ``pearp.PEARP_FIELDS``, short names checked with
 # ``pearp_fetch calibrate`` on the real +6 h file of 2026-11-30 12z. Rain and
@@ -423,6 +482,13 @@ PROFILES: dict[str, ConvertProfile] = {
     "arome-ifs": ConvertProfile(AROME_IFS_VARIABLES, static_packages=frozenset()),
     "ifs": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS)),
     "gfs": ConvertProfile(GFS_VARIABLES, required=GFS_REQUIRED, attrs=dict(NOAA_ATTRS)),
+    # Members 0 (control) to 30 from the GRIB ``number`` key.
+    "gefs": ConvertProfile(
+        GEFS_VARIABLES,
+        required=GFS_REQUIRED | {"lcc"},
+        attrs={**NOAA_ATTRS, "source": NOAA_ATTRS["source"].replace("gfs-bdp-pds", "gefs")},
+        spatial_chunk=ENSEMBLE_CHUNK,
+    ),
     # Members 1-50 from the GRIB ``number`` key, the control (``number`` 0) and
     # the orography from the ``control`` package.
     "ifs-ens": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS), spatial_chunk=ENSEMBLE_CHUNK),
@@ -486,6 +552,54 @@ def convert_units(values: np.ndarray, grib_units: str, target: str) -> np.ndarra
     if fn is None:
         raise ValueError(f"no conversion from GRIB units {grib_units!r} to {target!r}")
     return fn(values)
+
+
+def from_buckets(
+    values: np.ndarray, steps: np.ndarray, bucket: int, *, mean: bool = False
+) -> np.ndarray:
+    """Bucket totals or means (time first) -> amount or mean over each step.
+
+    Each value covers the time since the start of its bucket: ``(end - 1) //
+    bucket * bucket`` (GEFS, 6 h: 0-3 at +3 h, 0-6 at +6 h, 6-9 at +9 h). The
+    result covers the time since the previous lead time with a value: the
+    difference with that value when it is in the same bucket (for a mean,
+    weighted by the durations), the value itself otherwise. NaN at lead time
+    0 and where the field is missing; small negatives from packing clipped to 0.
+    """
+    out = np.full_like(values, np.nan)
+    prev_step, prev = None, None
+    for i, step in enumerate(steps):
+        cur = values[i]
+        if step == 0 or np.isnan(cur).all():
+            if step == 0:
+                prev_step, prev = None, None
+            continue
+        start = (int(step) - 1) // bucket * bucket
+        if prev_step is not None and prev_step > start:
+            if mean:
+                span = step - prev_step
+                out[i] = (cur * (step - start) - prev * (prev_step - start)) / span
+            else:
+                out[i] = cur - prev
+        else:
+            out[i] = cur
+        prev_step, prev = int(step), cur
+    np.maximum(out, 0, out=out, where=~np.isnan(out))
+    return out
+
+
+def regrid_bilinear(f: DecodedField, lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+    """Values of a regular lat/lon field at the points of another regular grid inside it."""
+    eps = 1e-6
+    if (
+        lats[0] < f.lats[0] - eps
+        or lats[-1] > f.lats[-1] + eps
+        or lons[0] < f.lons[0] - eps
+        or lons[-1] > f.lons[-1] + eps
+    ):
+        raise ValueError("target grid is not inside the field to regrid")
+    rows = np.stack([np.interp(lons, f.lons, row) for row in f.values])
+    return np.stack([np.interp(lats, f.lats, col) for col in rows.T], axis=1).astype(np.float32)
 
 
 def per_step(cumulative: np.ndarray, steps: np.ndarray) -> np.ndarray:
@@ -832,14 +946,19 @@ def _convert_spooled(
                 continue  # static field already read
             f = crop(decoded, bbox)
             del decoded  # the uncropped field is not needed any more
-            if grid is None:
-                grid = (f.lats, f.lons)
-            elif not (
+            same_grid = grid is not None and (
                 f.lats.shape == grid[0].shape
                 and f.lons.shape == grid[1].shape
                 and np.allclose(f.lats, grid[0], atol=1e-6)
                 and np.allclose(f.lons, grid[1], atol=1e-6)
-            ):
+            )
+            if spec.regrid and not same_grid:
+                if grid is None:
+                    raise ValueError(f"{path.name} {meta.key}: coarse field before the run grid")
+                f = DecodedField(regrid_bilinear(f, *grid), grid[0], grid[1])
+            elif grid is None:
+                grid = (f.lats, f.lons)
+            elif not same_grid:
                 raise ValueError(f"{path.name} {meta.key}: grid differs from the rest of the run")
             prev_units = units_seen.setdefault(spec.name, meta.units)
             if prev_units != meta.units:
@@ -923,13 +1042,23 @@ def _convert_spooled(
                 data += spool.assemble(part, m_idx, t_idx, shape)
             for part in parts:
                 spool.drop(part)
-            if spec.kind == "accum":
+            if spec.bucket_hours and spec.kind in ("accum", "mean"):
+                for i in range(len(members)):
+                    data[i] = from_buckets(
+                        data[i], steps, spec.bucket_hours, mean=spec.kind == "mean"
+                    )
+                if spec.kind == "mean" and spec.units == "%":
+                    # Differences of rounded means overshoot a little (102 %).
+                    np.minimum(data, 100.0, out=data, where=~np.isnan(data))
+            elif spec.kind == "accum":
                 for i in range(len(members)):
                     data[i] = per_step(data[i], steps)
             elif spec.kind == "max" and 0 in t_idx:
                 # A maximum over an empty period: IFS writes 0 at +0 h, store "no value".
                 data[:, t_idx[0]] = np.nan
-            expected = [int(h) for h in steps if not (spec.kind in ("accum", "max") and h == 0)]
+            expected = [
+                int(h) for h in steps if not (spec.kind in ("accum", "max", "mean") and h == 0)
+            ]
             # A lead time is a gap when one member at least has no value anywhere.
             gaps = [h for h in expected if np.isnan(data[:, t_idx[h]]).all(axis=(1, 2)).any()]
             if gaps:
@@ -993,6 +1122,10 @@ def _var_attrs(spec: VarSpec, grib_units: str) -> dict:
         attrs["accumulation"] = "since the previous time with a value, ending at this time"
     if spec.kind == "max":
         attrs["cell_method"] = "time: maximum over the step ending at the time coordinate"
+    if spec.kind == "mean":
+        attrs["cell_method"] = "time: mean over the step ending at the time coordinate"
+    if spec.regrid:
+        attrs["regridded"] = "bilinear from a coarser grid of the same model"
     return attrs
 
 
