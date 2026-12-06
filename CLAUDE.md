@@ -42,6 +42,11 @@ Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
   (deterministic_boost 3, interpolated_weight, family_weights arome 3,
   icon 3, arpege 2, ifs 1, variable_weights par modèle ou famille : lcc
   icon 3).
+- Run précédent de chaque modèle dans les clusters (tubing et moyennes) :
+  facteur d'âge 0,5^(âge/12 h), poids de famille inchangé (réparti au
+  prorata), section `previous_run` de config/clusters.yml. Route clusters :
+  `detail=true` = une ligne par valeur (modèle, run, membre, valeur brute
+  sans correction d'altitude, poids) ; défaut sans détail.
 
 ## Conventions
 Code et commentaires en anglais, documentation en français.

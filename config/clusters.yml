@@ -92,9 +92,20 @@ tubing:
   min_probability: 0.05
 
 # Same forecast stored twice: IFS-ENS member 0 is the IFS control run, i.e.
-# the IFS deterministic forecast at 0.25°. Dropped when `ifs` is used.
+# the IFS deterministic forecast at 0.25°. Dropped when `ifs` of the same run
+# is used.
 duplicates:
   ifs-ens: {member: 0, when: ifs}
+
+# Previous run of every model (lagged ensemble, Lionel 2026-12-06): the run
+# before the latest one (kept on disk by `convert --keep 2`) joins the tubing
+# and the means. Age factor 0.5 ** (age / half_life_hours), the age being the
+# hours between the model's latest run and this one: AROME 3 h older 0.84,
+# PEARP 12 h older 0.5. The family weight stays the same: it is shared by the
+# members of both runs in proportion to these factors. To recalibrate with the
+# bench (`--no-previous` compares). Remove the section for the latest runs only.
+previous_run:
+  half_life_hours: 12
 
 # Synoptic engine (docs/clusters.md, "Moteur synoptique"): same families,
 # windows and member weights, but the distance variables depend on the day

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
@@ -45,6 +46,8 @@ from point import derived
 from point.cells import CellIndex
 
 LATEST = "latest.json"
+# Published stores of a model: ``<run tag>.zarr`` (a store being written has another name).
+STORE_NAME = re.compile(r"^(\d{8}T\d{2}Z)\.zarr$")
 Method = Literal["bilinear", "nearest"]
 # Below this share of the total bilinear weight, valid corners are too far: NaN.
 MIN_WEIGHT = 0.25
@@ -148,7 +151,7 @@ def open_run(group: zarr.Group) -> OpenRun:
 class RunStore:
     """Published runs of one model under ``root`` (e.g. ``$DATA_DIR/arome``)."""
 
-    def __init__(self, root: Path, model: str, cache_size: int = 2) -> None:
+    def __init__(self, root: Path, model: str, cache_size: int = 3) -> None:
         self.root = Path(root)
         self.model = model
         self._cache: OrderedDict[str, OpenRun] = OrderedDict()
@@ -162,6 +165,27 @@ class RunStore:
         except FileNotFoundError as exc:
             raise NoRun(f"{self.model}: no published run ({p} missing)") from exc
         return _parse_run(payload["run"]), self.root / payload["path"]
+
+    def previous(self, latest: datetime | None = None) -> tuple[datetime, Path]:
+        """The published store just before ``latest`` (default: the one of
+        ``latest.json``), e.g. kept by ``convert --keep 2``; ``NoRun`` if none."""
+        if latest is None:
+            latest = self.latest()[0]
+        best: tuple[datetime, Path] | None = None
+        try:
+            entries = list(self.root.iterdir())
+        except FileNotFoundError as exc:
+            raise NoRun(f"{self.model}: {self.root} missing") from exc
+        for p in entries:
+            m = STORE_NAME.match(p.name)
+            if not m:
+                continue
+            run = datetime.strptime(m.group(1), "%Y%m%dT%HZ").replace(tzinfo=UTC)
+            if run < latest and (best is None or run > best[0]) and p.is_dir():
+                best = (run, p)
+        if best is None:
+            raise NoRun(f"{self.model}: no run before {latest:%Y-%m-%dT%HZ}")
+        return best
 
     def open(self, path: Path) -> OpenRun:
         """Open a store (``surface`` group, axes, array handles), caching the most recent ones.

@@ -35,6 +35,7 @@ sent as a ``Server-Timing`` header) does not defeat revalidation; a matching
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import time
@@ -496,6 +497,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "J+2 à J+4, pression mer de J+5 à J+7 (docs/clusters.md)"
             ),
         ] = "surface",
+        detail: Annotated[
+            bool,
+            Query(
+                description="true : pour chaque cluster, variable et échéance, une ligne par "
+                "membre (modèle, run, membre, valeur brute sans correction d'altitude, poids "
+                "dans la moyenne). Réponse de plusieurs Mo : débogage seulement."
+            ),
+        ] = False,
     ) -> Response:
         """Weighted Atger tubing over every model at the point (docs/clusters.md).
 
@@ -517,11 +526,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         stores = {m: settings.store(m) for m in names}  # 404 if not served
         unavailable: list[dict] = []
         runs: dict[str, datetime] = {}
+        previous: dict[str, datetime] = {}  # previous runs (clusters.yml previous_run)
         for name, store in stores.items():
             try:
                 runs[name] = store.latest()[0]
             except NoRun:
                 unavailable.append({"model": name, "reason": "no published run"})
+                continue
+            if cfg.previous_run:
+                with contextlib.suppress(NoRun):
+                    previous[name] = store.previous(runs[name])[0]
         if not runs:
             raise HTTPException(503, "aucun run disponible pour les modèles demandés")
         now = settings.clock()
@@ -529,6 +543,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         etag = _etag(
             "clusters",
             *(f"{m}@{runs[m]:%Y%m%dT%H%M}" for m in sorted(runs)),
+            *(f"{m}@prev@{previous[m]:%Y%m%dT%H%M}" for m in sorted(previous)),
             lat,
             lon,
             alt,
@@ -537,12 +552,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine,
             cfg.fingerprint,
             f"{_next_hour(now):%Y%m%dT%H}",
+            *(["detail"] if detail else []),  # the default ETag is unchanged
         )
         if (hit := _not_modified(request, etag)) is not None:
             return hit
         # Synoptic: second pass on the box (pressure), from J+2, for long runs only.
         box = box_plan(lat, lon, cfg, now, tz, until_day) if engine == "synoptic" else None
-        reads, errors = read_models({m: stores[m] for m in runs}, lat, lon, box)
+        reads, errors = read_models(
+            {m: stores[m] for m in runs}, lat, lon, box, previous=cfg.previous_run
+        )
         for name, exc in errors.items():
             reason = (
                 "point outside the model grid"
@@ -566,6 +584,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 now=now,
                 tz=tz,
                 until_day=until_day,
+                detail=detail,
             )
         except ValueError as exc:  # no model covers any window, no common variable
             raise HTTPException(503, f"clusters impossibles : {exc}") from exc

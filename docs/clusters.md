@@ -253,6 +253,43 @@ Dans une moyenne de cluster, avec le boost de 3, AROME compte comme trois
 membres d'AROME-PE : un déterministe seul dans un cluster de 10 membres de
 son ensemble y pèse 23 %.
 
+### Run précédent (ensemble décalé, `previous_run`)
+
+Décision de Lionel (2026-12-06) : le run précédent de **chaque** modèle,
+gardé sur disque par `convert --keep 2`, entre aussi dans les clusters,
+avec un poids plus faible que le run frais.
+
+- Âge d'un run : heures entre le dernier run du modèle et celui-ci (AROME
+  3 h, ARPEGE et ICON-D2-EPS 6 h, PEARP, IFS-ENS et AROME-PE 12 h aujourd'hui).
+- Facteur d'âge : `0,5 ** (âge / half_life_hours)`, demi-vie de 12 h
+  (`previous_run.half_life_hours` de `config/clusters.yml`, à recalibrer au
+  banc) : 0,84 à 3 h, 0,71 à 6 h, 0,5 à 12 h. Le run frais vaut 1.
+- **Le poids de la famille ne change pas** : il se répartit entre les membres
+  des deux runs au prorata de ces facteurs. Membre :
+  `poids_famille × facteur_portée × facteur_âge / Σ facteurs_âge de la famille`.
+  Sans run précédent, la somme vaut le nombre de membres : poids d'avant.
+  Exemple PEARP + ARPEGE avec les deux runs à 12 h : run frais 1/54, run
+  précédent 0,5/54 par membre (famille = 1).
+- Ce poids sert au tubing (appartenance, probabilités) **et** aux moyennes
+  (où s'ajoutent les facteurs de `means.yml`).
+- Doublon IFS : le membre 0 d'IFS-ENS n'est retiré que si IFS **du même run**
+  est utilisé (IFS 06z et IFS-ENS 00z ne sont pas la même prévision).
+- Lecture : `RunStore.previous()` prend le store `AAAAMMJJTHHZ.zarr` juste
+  avant celui de `latest.json` ; un modèle sans run précédent n'en a pas,
+  sans erreur. La lecture est faite dans la même passe que les derniers runs
+  (mesuré en synthétique, 9 modèles : lecture 42 → 84 ms, calcul 93 → 177 ms).
+- Sortie : dans `models` et `excluded_models`, une entrée par run, celle du
+  run précédent avec `previous: true`, `age_hours`, `age_factor` ; dans un
+  cluster, `by_model` et `sourcing` comptent les deux runs, `members` le run
+  frais et `previous_members` le run précédent ; `extreme` porte `run` et
+  `previous` s'il vient du run précédent. L'`ETag` dépend des deux runs.
+- Le banc compare avec `--no-previous`. Supprimer la section revient aux
+  derniers runs seuls (empreinte d'avant).
+
+Risques connus : le run précédent peut garder en vie un scénario que le
+nouveau run a abandonné (cluster fait surtout de membres `previous_members`),
+et les deux runs d'un modèle sont corrélés à courte échéance.
+
 ### Poids des moyennes (`config/means.yml`)
 
 Une fois les clusters formés, chaque cluster est résumé par des séries
@@ -439,6 +476,20 @@ série (`provided_by`, `models`). Les comptes sont donnés pour la température 
 un trou ponctuel d'une autre variable (lcc absente à +0 h chez AROME-PE) n'y
 apparaît pas. Taille mesurée : ~6 Ko par cluster en JSON (test à trois modèles, 48 h), numéros de
 membres compris ; `members` pourra passer sur demande si la réponse grossit.
+
+**Détail par valeur** (`detail=true`, demande de Lionel, 2026-12-06) : chaque
+cluster porte `detail` (et `hourly.detail` dans la première fenêtre), par
+série (`temperature`, `precipitation`, `wind_speed`, `wind_gust`, `cloud_l`,
+`cloud_total`, `pressure_msl` en synoptique ; pas `wind_direction`, tirée
+des moyennes de u et v), une liste par échéance de lignes
+`[modèle, run, membre, valeur, poids]` (colonnes dans `detail_columns` de la
+fenêtre). La valeur est **brute** : t2m sans correction d'altitude
+(l'orographie de chaque modèle est dans `models[].orog`), donc la moyenne
+pondérée de ces valeurs n'est pas la température affichée. Le poids est la
+part du membre dans la moyenne à cette échéance (somme 1), facteurs de
+`means.yml` et poids 0,5 des valeurs lissées compris. Taille mesurée
+(synthétique, 9 modèles, 135 membres en J-J+1) : 3,2 Mo, 268 Ko compressés,
+~100 ms de plus. Sans `detail`, réponse et `ETag` inchangés.
 
 ## Premières mesures réelles (2026-12-04)
 

@@ -92,6 +92,10 @@ class ModelRead:
     box_times: list[datetime] = field(default_factory=list)  # times of ``box``
     # Time of the box pass alone (part of ``read_ms``; 0 without a box).
     box_ms: float = 0.0
+    # Previous run of the model (``read_models(previous=True)``): hours between
+    # the model's latest run and this one (0 for the latest run).
+    previous: bool = False
+    age_hours: float = 0.0
 
     @property
     def ensemble(self) -> bool:
@@ -102,8 +106,11 @@ class ModelRead:
         return self.times[-1]
 
 
-def _request(store: RunStore, lat: float, lon: float) -> PointRequest:
-    run, path = store.latest()
+def _request(
+    store: RunStore, lat: float, lon: float, latest: datetime | None = None
+) -> PointRequest:
+    """Request of the latest run, or with ``latest`` (its run time) of the run before it."""
+    run, path = store.latest() if latest is None else store.previous(latest)
     opened = store.open(path)  # axes and array handles cached per run
     names = sorted(NEEDED & opened.arrays.keys())
     return PointRequest(opened, store.model, run, lat, lon, variables=names, member=None)
@@ -194,7 +201,9 @@ def target_elevation(
         return float(elevation), "user"
     if dem is not None and (value := dem(lat, lon)) is not None:
         return float(value), "dem"
-    by_model = {r.model: r for r in reads}
+    by_model: dict[str, ModelRead] = {}
+    for r in sorted(reads, key=lambda r: r.previous):  # latest run first
+        by_model.setdefault(r.model, r)
     for name in (*RESOLUTION_ORDER, *by_model):
         r = by_model.get(name)
         if r is not None and r.orog is not None:
@@ -208,6 +217,10 @@ class Member:
     number: int
     weight: float
     deterministic: bool
+    run: datetime | None = None
+    # Previous run of the model, and its age factor (config.age_factor).
+    previous: bool = False
+    age: float = 1.0
 
 
 @dataclass
@@ -336,9 +349,10 @@ def align_members(
     grid = align.time_grid(start, end, step)
     if not grid:
         raise ValueError("empty window")
-    covered = {r.model: coverage(r, grid, step) for r in reads}
+    # Keyed by read: with ``previous_run`` a model has two runs.
+    covered = {id(r): coverage(r, grid, step) for r in reads}
     eps = 1e-9
-    used_models = {m for m, c in covered.items() if c >= config.min_coverage - eps}
+    used = {id(r) for r in reads if covered[id(r)] >= config.min_coverage - eps}
     h_parts: dict[str, list[np.ndarray]] = {}
     h_native: dict[str, list[np.ndarray]] = {}
     members: list[Member] = []
@@ -346,39 +360,49 @@ def align_members(
     providers: dict[str, set[str]] = {}
     models, excluded = [], []
     for r in reads:
-        if r.model in used_models and (lacking := [n for n in box_names if n not in r.box]):
-            used_models.discard(r.model)
+        if id(r) in used and (lacking := [n for n in box_names if n not in r.box]):
+            used.discard(id(r))
             excluded.append(
                 {
                     "model": r.model,
                     "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "coverage": round(covered[r.model], 3),
+                    "coverage": round(covered[id(r)], 3),
                     "reason": f"no {', '.join(lacking)} on the box",
                 }
+                | ({"previous": True} if r.previous else {})
             )
+    used_runs = {(r.model, r.run) for r in reads if id(r) in used}
     for r in reads:
-        if r.model not in used_models:
-            if not any(e["model"] == r.model for e in excluded):
-                excluded.append(_excluded(r, covered[r.model], config))
+        if id(r) not in used:
+            if not any(
+                e["model"] == r.model and e.get("previous", False) == r.previous for e in excluded
+            ):
+                entry = _excluded(r, covered[id(r)], config)
+                excluded.append(entry | ({"previous": True} if r.previous else {}))
             continue
         keep = np.ones(len(r.members), dtype=bool)
         dropped = []
         dup = config.duplicates.get(r.model)
-        if dup is not None and dup[1] in used_models and dup[0] in r.members:
+        # Same forecast only when both come from the same run.
+        if dup is not None and (dup[1], r.run) in used_runs and dup[0] in r.members:
             keep[r.members.index(dup[0])] = False
             dropped.append(dup[0])
         n = int(keep.sum())
         share = (min(grid[-1], r.last_time) - r.run) / (r.last_time - r.run)
         factor = config.range_factor(share)
+        age = config.age_factor(r.age_hours) if r.previous else 1.0
         if config.family_weight(config.family(r.model)) * factor <= 0:
             excluded.append({"model": r.model, "reason": "weight 0"})
             continue
         s = {k: v[keep] for k, v in r.series.items()}
-        t2m = s.get("t2m")
+        t2m_raw = s.get("t2m")
+        t2m = t2m_raw
         if t2m is not None and target is not None and r.orog is not None:
             t2m = derived.correct_temperature(t2m, r.orog, target)
         fields: dict[str, np.ndarray | None] = {
             "t2m": None if t2m is None else align.instant(t2m, r.times, grid),
+            # Without altitude correction: the raw values of ``detail``.
+            "t2m_raw": None if t2m_raw is None else align.instant(t2m_raw, r.times, grid),
         }
         for name in ("u10", "v10", "lcc", "tcc"):
             v = s.get(name)
@@ -400,28 +424,30 @@ def align_members(
                 providers.setdefault(name, set()).add(r.model)
             parts.setdefault(name, []).append(values)
         if hours:
-            hourly = _hourly_fields(s, t2m, r, hours, n, config.step_hours)
+            hourly = _hourly_fields(s, t2m, t2m_raw, r, hours, n, config.step_hours)
             for name, (values, native) in hourly.items():
                 h_parts.setdefault(name, []).append(values)
                 h_native.setdefault(name, []).append(native)
         # Weight set below, once every member of the family is known.
         members += [
-            Member(r.model, m, factor, not r.ensemble)
+            Member(r.model, m, factor, not r.ensemble, r.run, r.previous, age)
             for m, k in zip(r.members, keep, strict=True)
             if k
         ]
-        models.append(
-            {
-                "model": r.model,
-                "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "ensemble": r.ensemble,
-                "family": config.family(r.model),
-                "members": n,
-                "coverage": round(covered[r.model], 3),
-                "dropped_members": dropped,
-                "range_factor": round(factor, 3),
-            }
-        )
+        entry = {
+            "model": r.model,
+            "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ensemble": r.ensemble,
+            "family": config.family(r.model),
+            "members": n,
+            "coverage": round(covered[id(r)], 3),
+            "dropped_members": dropped,
+            "range_factor": round(factor, 3),
+            "orog": None if r.orog is None else round(float(r.orog), 1),
+        }
+        if r.previous:
+            entry |= {"previous": True, "age_hours": r.age_hours, "age_factor": round(age, 3)}
+        models.append(entry)
     if not members:
         raise ValueError("no model covers the window")
     _family_weights(members, models, config)
@@ -452,22 +478,27 @@ def _family_weights(members: list[Member], models: list[dict], config: ClusterCo
     weighs like any member. ``deterministic_boost`` only applies to the means.
     """
     count: dict[str, int] = {}
+    ages: dict[str, float] = {}
     for m in members:
         f = config.family(m.model)
         count[f] = count.get(f, 0) + 1
+        ages[f] = ages.get(f, 0.0) + m.age
+    # Without previous runs every age is 1: weight = family weight x range / members.
     for m in members:
         f = config.family(m.model)
-        m.weight = config.family_weight(f) * m.weight / count[f]
-    by_model = {m.model: m.weight for m in members}
+        m.weight = config.family_weight(f) * m.weight * m.age / ages[f]
+    by_run = {(m.model, m.run): m.weight for m in members}
     for entry in models:
+        run = datetime.strptime(entry["run"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         entry["family_weight"] = config.family_weight(entry["family"])
         entry["family_members"] = count[entry["family"]]
-        entry["member_weight"] = round(by_model[entry["model"]], 5)
+        entry["member_weight"] = round(by_run[(entry["model"], run)], 5)
 
 
 def _hourly_fields(
     s: dict[str, np.ndarray],
     t2m: np.ndarray | None,
+    t2m_raw: np.ndarray | None,
     r: ModelRead,
     hours: list[datetime],
     n: int,
@@ -476,7 +507,11 @@ def _hourly_fields(
     """Hourly (values, native) of one model's kept members; NaN where absent."""
     empty = (np.full((n, len(hours)), np.nan), np.zeros((n, len(hours)), dtype=bool))
     out = {}
-    sources = {"t2m": t2m, **{k: s.get(k) for k in ("u10", "v10", "lcc", "tcc")}}
+    sources = {
+        "t2m": t2m,
+        "t2m_raw": t2m_raw,
+        **{k: s.get(k) for k in ("u10", "v10", "lcc", "tcc")},
+    }
     for name, values in sources.items():
         out[name] = empty if values is None else align.hourly_instant(values, r.times, hours, step)
     rain = align.total_precipitation(s)
@@ -647,12 +682,57 @@ def cloud_modes(values: np.ndarray, w: np.ndarray) -> dict:
     }
 
 
-def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[Member]) -> dict:
-    """Weighted mean series of one cluster (weights of config/means.yml)."""
+DETAIL_COLUMNS = ("model", "run", "member", "value", "weight")
+
+
+def detail_rows(members: list[Member], values: np.ndarray, w: np.ndarray) -> list[list[list]]:
+    """Per time, one row per member with a value: model, run, member, raw value
+    and its weight in the cluster mean at that time (shares summing to 1).
+
+    ``w`` is one weight per member, or (member, time) for the hourly means.
+    """
+    ww = w if w.ndim == 2 else np.broadcast_to(w[:, None], values.shape)
+    ok = ~np.isnan(values)
+    ww = np.where(ok, ww, 0.0)
+    den = ww.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        share = np.where(den > 0, ww / den, 0.0)
+    runs = [None if m.run is None else m.run.strftime("%Y-%m-%dT%H:%M:%SZ") for m in members]
+    out = []
+    for t in range(values.shape[1]):
+        out.append(
+            [
+                [
+                    m.model,
+                    runs[k],
+                    m.number,
+                    round(float(values[k, t]), 2),
+                    round(float(share[k, t]), 5),
+                ]
+                for k, m in enumerate(members)
+                if ok[k, t]
+            ]
+        )
+    return out
+
+
+def summarise(
+    idx: np.ndarray,
+    a: Aligned,
+    config: ClusterConfig,
+    members: list[Member],
+    detail: bool = False,
+) -> dict:
+    """Weighted mean series of one cluster (weights of config/means.yml).
+
+    ``detail``: also every member's raw value (t2m without altitude correction)
+    and weight in each mean (``detail_rows``), under ``detail``.
+    """
     sub = [members[i] for i in idx]
     f = {k: v[idx] for k, v in a.fields.items()}
     in_cluster = sorted({m.model for m in sub})
     series = {}
+    rows: dict[str, list] = {}
 
     def mean(source: str, values: np.ndarray | None = None) -> np.ndarray:
         values = f[source] if values is None else values
@@ -670,6 +750,11 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
             entry["provided_by"] = f"fournie par {len(provided)} modèles sur {len(in_cluster)}"
             entry["models"] = provided
         series[name] = entry
+        if detail and name != "wind_direction":
+            shown = f["t2m_raw"] if name == "temperature" else raw
+            if shown is None:
+                shown = f[source]
+            rows[name] = detail_rows(sub, shown, mean_weights(sub, config, source))
 
     put("temperature", mean("t2m"), "t2m", f["t2m"])
     put("precipitation", mean("precip3h"), "precip3h", f["precip3h"])
@@ -685,15 +770,21 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
     by_model: dict[str, int] = {}
     for i in idx:
         by_model[members[i].model] = by_model.get(members[i].model, 0) + 1
+    previous = [m for m in sub if m.previous]
     out = {
         "size": len(idx),
         "by_model": by_model,
-        "members": _member_ids(sub),
+        "members": _member_ids([m for m in sub if not m.previous]),
         "sourcing": _sourcing(sub, f["t2m"]),
         "series": series,
     }
+    if previous:
+        # Members of the previous runs (counted in by_model and sourcing too).
+        out["previous_members"] = _member_ids(previous)
+    if detail:
+        out["detail"] = rows
     if a.hourly is not None:
-        out["hourly"] = summarise_hourly(idx, a.hourly, config, sub)
+        out["hourly"] = summarise_hourly(idx, a.hourly, config, sub, detail)
     return out
 
 
@@ -721,7 +812,7 @@ def _sourcing(members: list[Member], values: np.ndarray, keep=None) -> dict[str,
 
 
 def summarise_hourly(
-    idx: np.ndarray, h: Hourly, config: ClusterConfig, members: list[Member]
+    idx: np.ndarray, h: Hourly, config: ClusterConfig, members: list[Member], detail: bool = False
 ) -> dict:
     """Hourly weighted means of one cluster; smoothed values weigh ``interpolated_weight``.
 
@@ -743,9 +834,13 @@ def summarise_hourly(
             return np.where(den > 0, num.sum(axis=0) / den, np.nan)
 
     series = {}
+    rows: dict[str, list] = {}
 
     def put(name: str, values: np.ndarray, source: str) -> None:
         ww = weights(source)
+        if detail:
+            shown = f["t2m_raw"] if source == "t2m" else values
+            rows[name] = detail_rows(members, shown, ww)
         entry = {"units": DISPLAY_UNITS[name], "values": _round(mean(values, ww))}
         smoothed_rows = ~nat[source] & ~np.isnan(f[source])
         smoothed = sorted({members[i].model for i in np.nonzero(smoothed_rows.any(axis=1))[0]})
@@ -772,7 +867,18 @@ def summarise_hourly(
     put("wind_gust", f["gust"], "gust")
     put("cloud_l", f["lcc"], "lcc")
     put("cloud_total", f["tcc"], "tcc")
-    return {"sourcing": sourcing, "series": series}
+    out = {"sourcing": sourcing, "series": series}
+    if detail:
+        out["detail"] = rows
+    return out
+
+
+def _member_ref(m: Member) -> dict:
+    """A member in the output: model and number (and run, for a previous run)."""
+    out: dict = {"model": m.model, "member": m.number}
+    if m.previous and m.run is not None:
+        out |= {"run": m.run.strftime("%Y-%m-%dT%H:%M:%SZ"), "previous": True}
+    return out
 
 
 @dataclass
@@ -799,10 +905,12 @@ def cluster_point(
     step: int | None = None,
     hourly: bool = True,
     variables: dict[str, DistanceVariable] | None = None,
+    detail: bool = False,
 ) -> ClusterResult:
     """One window: tubing and cluster summaries (``cluster_days`` for the API).
 
     ``variables``: the window's distance variables (default ``config.variables``).
+    ``detail``: every member's raw value and weight in each cluster mean.
     With none usable (rain only, dry everywhere), ``config.single_when_empty``
     gives one cluster of every member; otherwise ``ValueError``.
     """
@@ -843,7 +951,7 @@ def cluster_point(
     central_share, tube_shares = tb.shares(w)
     clusters = [
         {"kind": "central", "probability": round(central_share, 3)}
-        | summarise(tb.central, a, config, a.members)
+        | summarise(tb.central, a, config, a.members, detail)
     ]
     best = max([central_share, *tube_shares])
     small = [
@@ -860,10 +968,10 @@ def cluster_point(
             {
                 "kind": "tube",
                 "probability": round(share, 3),
-                "extreme": {"model": ext.model, "member": ext.number},
+                "extreme": _member_ref(ext),
                 "distance": round(float(tb.distances[tube.extreme]), 3),
             }
-            | summarise(tube.members, a, config, a.members)
+            | summarise(tube.members, a, config, a.members, detail)
         )
     if small and len(small) >= config.others_min_tubes:
         # Tubes below min_probability are grouped: one "others" entry, shown
@@ -874,12 +982,9 @@ def cluster_point(
                 "kind": "others",
                 "probability": round(sum(p for _, p in small), 3),
                 "tubes": len(small),
-                "extremes": [
-                    {"model": a.members[t.extreme].model, "member": a.members[t.extreme].number}
-                    for t, _ in small
-                ],
+                "extremes": [_member_ref(a.members[t.extreme]) for t, _ in small],
             }
-            | summarise(idx, a, config, a.members)
+            | summarise(idx, a, config, a.members, detail)
         )
     candidates = [k for k, c in enumerate(clusters) if c["kind"] != "others"]
     order = sorted(candidates, key=lambda k: -clusters[k]["probability"])
@@ -917,6 +1022,8 @@ def cluster_point(
         "most_likely": order[0],
         "config": config.fingerprint,
     }
+    if detail:
+        body["detail_columns"] = list(DETAIL_COLUMNS)
     if config.engine != "surface":
         body["engine"] = config.engine
         if not feats.variables:
@@ -974,6 +1081,7 @@ def cluster_days(
     now: datetime | None = None,
     tz: str | None = None,
     until_day: int | None = None,
+    detail: bool = False,
 ) -> DaysResult:
     """Clusters per window (``day_windows``): one tubing each, with the models
     covering at least ``min_coverage`` of the window.
@@ -1024,6 +1132,7 @@ def cluster_days(
                 step=step,
                 hourly=first,
                 variables=config.variables_for(w.days),
+                detail=detail,
             )
         except ValueError as exc:
             errors.append(str(exc))
@@ -1085,7 +1194,11 @@ def _window_step(
 
 
 def read_models(
-    stores: Mapping[str, RunStore], lat: float, lon: float, box: BoxPlan | None = None
+    stores: Mapping[str, RunStore],
+    lat: float,
+    lon: float,
+    box: BoxPlan | None = None,
+    previous: bool = False,
 ) -> tuple[list[ModelRead], dict[str, Exception]]:
     """Read every model; a model without run or outside its grid is reported, not fatal.
 
@@ -1098,38 +1211,64 @@ def read_models(
     With ``box``, a second pass reads its variables on the box for every model
     whose run lasts past ``box.after`` (``ModelRead.box``); a model whose box
     cannot be read (ICON grid) simply has none.
+
+    With ``previous``, the run before the latest one of each model is read in
+    the same pass (``ModelRead.previous``, after the latest reads); a model
+    without one, or whose previous run fails, simply has none (no error).
     """
     t0 = time.perf_counter()
-    requests, names, errors = [], [], {}
+    requests, keys, errors = [], [], {}
     for name, store in stores.items():
         try:
-            requests.append(_request(store, lat, lon))
-            names.append(name)
+            req = _request(store, lat, lon)
         except (LookupError, ValueError) as exc:  # NoRun
             errors[name] = exc
+            continue
+        requests.append(req)
+        keys.append((name, False))
+    if previous:
+        for (name, _), req in list(zip(keys, requests, strict=True)):
+            try:
+                requests.append(_request(stores[name], lat, lon, req.run))
+            except (LookupError, ValueError):  # no previous run
+                continue
+            keys.append((name, True))
     results = read_many(requests)
-    by_name = dict(zip(names, requests, strict=True))
-    box_reqs = []
+    by_key = dict(zip(keys, requests, strict=True))
+    latest_run = {name: req.run for (name, prev), req in by_key.items() if not prev}
+    box_reqs, box_keys = [], []
     if box is not None:
-        for name, res in zip(names, results, strict=True):
+        for key, res in zip(keys, results, strict=True):
             if isinstance(res, Exception) or (box.after is not None and res.times[-1] < box.after):
                 continue
-            req = by_name[name]
+            req = by_key[key]
             box_reqs.append(
-                BoxRequest(req.source, name, req.run, box.lats, box.lons, box.variables, box.start)
+                BoxRequest(
+                    req.source, key[0], req.run, box.lats, box.lons, box.variables, box.start
+                )
             )
+            box_keys.append(key)
     t_box = time.perf_counter()
-    boxes = {b.model: b for b in read_boxes(box_reqs) if not isinstance(b, Exception)}
+    boxes = {
+        k: b
+        for k, b in zip(box_keys, read_boxes(box_reqs), strict=True)
+        if not isinstance(b, Exception)
+    }
     box_ms = (time.perf_counter() - t_box) * 1000 if box_reqs else 0.0
     read_ms = (time.perf_counter() - t0) * 1000
     reads = []
-    for name, res in zip(names, results, strict=True):
+    for key, res in zip(keys, results, strict=True):
+        name, prev = key
         if isinstance(res, Exception):  # OutOfDomain
-            errors[name] = res
+            if not prev:
+                errors[name] = res
             continue
         r = _model_read(res, read_ms)
         r.box_ms = box_ms
-        b = boxes.get(name)
+        if prev:
+            r.previous = True
+            r.age_hours = (latest_run[name] - r.run).total_seconds() / 3600
+        b = boxes.get(key)
         if b is not None:
             r.box = {k: np.asarray(v, dtype=float) for k, v in b.series.items()}
             r.box_times = list(b.times)
