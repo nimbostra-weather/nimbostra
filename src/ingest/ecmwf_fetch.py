@@ -42,9 +42,33 @@ logger = logging.getLogger("ingest.ecmwf_fetch")
 
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()  # before argparse: defaults read RAW_DIR / ECMWF_SOURCES
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    return run_cli(
+        argv,
+        description=__doc__.splitlines()[0],
+        models=MODELS,
+        default_model="ifs",
+        client_cls=OpenDataClient,
+        sources=env_sources(),
+        known_sources=sorted(SOURCES),
+        log=logger,
+    )
+
+
+def run_cli(
+    argv: list[str] | None,
+    *,
+    description: str,
+    models: dict,
+    default_model: str,
+    client_cls: type[OpenDataClient],
+    sources: tuple[str, ...],
+    known_sources: list[str],
+    log: logging.Logger,
+) -> int:
+    """``plan`` / ``fetch`` for any open data client (ECMWF, NOAA)."""
+    ap = argparse.ArgumentParser(description=description)
     ap.add_argument("command", choices=["plan", "fetch"])
-    ap.add_argument("--model", default="ifs", choices=sorted(MODELS))
+    ap.add_argument("--model", default=default_model, choices=sorted(models))
     ap.add_argument(
         "--root",
         type=Path,
@@ -55,8 +79,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--candidates", type=int, default=4, help="recent runs to consider")
     ap.add_argument(
         "--sources",
-        default=",".join(env_sources()),
-        help=f"mirrors in order, names among {sorted(SOURCES)} or URLs (default: ecmwf,google,aws)",
+        default=",".join(sources),
+        help=f"mirrors in order, names among {known_sources} or URLs (default: {','.join(sources)})",
     )
     ap.add_argument("--max-lead", type=int, default=None, help="last lead time in hours")
     ap.add_argument("--rate", type=float, default=None, help="requests per second, all workers")
@@ -69,17 +93,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
-    model = MODELS[args.model]
+    model = models[args.model]
     if args.max_lead is not None:
         model = replace(model, max_lead_hours=args.max_lead)
-    sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    chosen = [s.strip() for s in args.sources.split(",") if s.strip()]
     root = args.root / model.name
     try:
         with httpx.Client(follow_redirects=True) as http:
-            client = OpenDataClient(
+            client = client_cls(
                 model,
                 http,
-                sources=sources,
+                sources=chosen,
                 limiter=RateLimiter(args.rate) if args.rate else None,
                 workers=args.workers,
             )
@@ -93,15 +117,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             report = client.fetch_latest(root, max_candidates=args.candidates)
     except ValueError as exc:
-        logger.error("%s", exc)
+        log.error("%s", exc)
         return 2
     except OpenDataError as exc:
-        logger.error("%s", exc)
+        log.error("%s", exc)
         return 1
 
     if report.run is None:
         return 0
-    logger.info(
+    log.info(
         "%s %s: %d lead times fetched (%d messages, %.2f GB), %d skipped, %d failed, "
         "%d calls, %d throttled",
         model.name,
@@ -117,14 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     if report.newer_failed:
         # Exit 0 so that the conversion of the fallback run still happens; the
         # freshness alert (health) reports a run that stays too old.
-        logger.warning(
+        log.warning(
             "%s: fell back to %s, newer run(s) %s could not be staged",
             model.name,
             format_run(report.run),
             ", ".join(format_run(r) for r in report.newer_failed),
         )
     for name, steps in report.lacking.items():
-        logger.warning(
+        log.warning(
             "%s %s: %s absent from the source at %d lead time(s) (+%d..+%d h), missing from the store there",
             model.name,
             format_run(report.run),
@@ -135,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.keep and report.ok:
         for run in prune_runs(root, args.keep):
-            logger.info("pruned %s", format_run(run))
+            log.info("pruned %s", format_run(run))
     return 0 if report.ok else 1
 
 

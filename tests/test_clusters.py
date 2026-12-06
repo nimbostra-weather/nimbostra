@@ -353,7 +353,7 @@ def test_means_file_is_read_next_to_clusters_file(tmp_path):
     """means.yml sits next to clusters.yml; absent, the means are neutral and
     the fingerprint is the one clusters.yml had alone (cache unchanged)."""
     shipped = config.load()
-    assert shipped.mean_family_weights == {"arome": 3.0, "icon": 3.0, "arpege": 2.0, "ifs": 1.0}
+    assert shipped.mean_family_weights == {"arome": 3.0, "icon": 3.0, "arpege": 2.0, "ifs": 1.0, "gfs": 1.0}
     assert shipped.mean_factor("icon-d2-eps", False, "lcc") == 9.0
     assert shipped.mean_factor("arpege", True, "lcc") == 6.0  # 2 x boost 3
     assert shipped.mean_factor("pearp", False, "t2m") == 2.0

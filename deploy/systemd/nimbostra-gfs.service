@@ -1,0 +1,31 @@
+# Download the latest published NOAA GFS 0.25° run (AWS open data), then convert it to Zarr.
+# Both steps are no-ops when nothing new is published. No credentials needed;
+# NOAA_SOURCES in .env may reorder the mirrors (default aws,google).
+# Paths and user are defaults: adapt them (see docs/exploitation.md).
+[Unit]
+Description=Nimbostra: GFS ingestion (NOAA open data -> Zarr)
+Wants=network-online.target
+After=network-online.target
+OnFailure=nimbostra-alert@%n.service
+
+[Service]
+Type=oneshot
+User=nimbostra
+Group=nimbostra
+WorkingDirectory=/opt/nimbostra/src
+EnvironmentFile=/opt/nimbostra/.env
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.noaa_fetch fetch --keep 1
+ExecStart=/opt/nimbostra/.venv/bin/python -m ingest.mf_paquets_convert convert --model gfs --keep 2
+TimeoutStartSec=45min
+Nice=10
+IOSchedulingClass=idle
+# One global 0.25° field decoded at a time (1440 x 721), the cropped run is small.
+MemoryMax=2G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/data/raw /data/zarr
+
+[Install]
+WantedBy=multi-user.target

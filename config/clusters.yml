@@ -8,7 +8,8 @@
 # member weight = family weight / members of the family in the window:
 # AROME family 1/26 (AROME + 25 AROME-PE; 1/27 with AROME-IFS, a second
 # deterministic AROME driven by IFS), ARPEGE 1/36 (ARPEGE + 35 PEARP),
-# IFS 1/51 (IFS + 50 IFS-ENS, the IFS-ENS control being IFS itself).
+# IFS 1/51 (IFS + 50 IFS-ENS, the IFS-ENS control being IFS itself),
+# GFS 1/32 (GFS + 31 GEFS).
 # A model in no family is a family of its own, weight 1.
 families:
   arome: {weight: 1.0, models: [arome, arome-pe, arome-ifs]}
@@ -17,6 +18,9 @@ families:
   # ICON-D2 + ICON-D2-EPS (20 members, 1/21 each): +48 h and part of France only;
   # outside its domain the family is simply absent from the tubing.
   icon: {weight: 1.0, models: [icon-d2, icon-d2-eps]}
+  # GFS + GEFS (31 members, gec00 is the GEFS control, not GFS: 1/32 each once
+  # GEFS is ingested; GFS alone weighs the whole family until then).
+  gfs: {weight: 1.0, models: [gfs, gefs]}
 
 # Weight decay at the end of a model's range: factor 1 until `start` (share of
 # the model's last lead time reached by the end of the window), then linear

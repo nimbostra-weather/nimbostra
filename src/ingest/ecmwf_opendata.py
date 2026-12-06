@@ -101,6 +101,8 @@ class OpenDataModel:
     members: int = 0
     package: str = PACKAGE
     extra: tuple[OpenDataModel, ...] = ()
+    # Written in the staging manifest.
+    source_label: str = "ECMWF open data"
 
     def steps(self, run: datetime) -> list[int]:
         """Lead times (hours) of ``run`` up to ``max_lead_hours``."""
@@ -117,6 +119,9 @@ class OpenDataModel:
             f"{base}/{run:%Y%m%d}/{run:%H}z/ifs/{self.resol}/{self.stream}/"
             f"{run:%Y%m%d%H}0000-{step}h-{self.stream}-{self.type}{suffix}.grib2"
         )
+
+    def index_url(self, base: str, run: datetime, step: int) -> str:
+        return self.file_url(base, run, step).removesuffix(".grib2") + ".index"
 
     def canonical(self, param: str) -> str:
         return dict(self.aliases).get(param, param)
@@ -328,12 +333,13 @@ class OpenDataClient:
         rng: random.Random | None = None,
         timeout: httpx.Timeout | float = DEFAULT_TIMEOUT,
     ) -> None:
-        unknown = [s for s in sources if s not in SOURCES and not s.startswith("https://")]
+        known = self.known_sources(model)
+        unknown = [s for s in sources if s not in known and not s.startswith("https://")]
         if unknown or not sources:
-            raise ValueError(f"unknown sources {unknown}; known: {sorted(SOURCES)}")
+            raise ValueError(f"unknown sources {unknown}; known: {sorted(known)}")
         self.model = model
         self.http = http
-        self.sources = [SOURCES.get(s, s).rstrip("/") for s in sources]
+        self.sources = [known.get(s, s).rstrip("/") for s in sources]
         self.down: set[str] = set()  # sources dropped after persistent throttling
         self._own_limiter = limiter is None
         self.limiter = limiter or RateLimiter(model.rate_per_second)
@@ -346,6 +352,11 @@ class OpenDataClient:
         self.http_calls = 0
         self.throttled = 0
         self.lacking: dict[str, list[int]] = {}
+
+    @staticmethod
+    def known_sources(model: OpenDataModel) -> dict[str, str]:
+        """Source names accepted by ``sources``, with their base URL."""
+        return SOURCES
 
     # ----------------------------------------------------------------- low level
 
@@ -414,7 +425,7 @@ class OpenDataClient:
         """
         last = self.model.steps(run)[-1]
         for base in self.active_sources():
-            url = self.model.file_url(base, run, last).removesuffix(".grib2") + ".index"
+            url = self.model.index_url(base, run, last)
             try:
                 self._get(url, what=f"{format_run(run)} +{last}h index")
                 return True
@@ -462,7 +473,7 @@ class OpenDataClient:
     ) -> tuple[int, int]:
         url = part.file_url(base, run, step)
         tag = f"{format_run(run)} {part.stream} +{step}h"
-        index = self._get(url.removesuffix(".grib2") + ".index", what=f"{tag} index")
+        index = self._get(part.index_url(base, run, step), what=f"{tag} index")
         parsed = parse_index(index.decode())
         records = select(parsed, part, step)
         for name in lacking(parsed, part, step):
@@ -588,7 +599,7 @@ def write_manifest(stage: RunStage, model: OpenDataModel, steps: Sequence[int]) 
         "packages": {
             part.package: [step_label(s) for s in steps] for part in (model, *model.extra)
         },
-        "source": "ECMWF open data",
+        "source": model.source_label,
         "completed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     _atomic_write(stage.path / MANIFEST, json.dumps(manifest, indent=2).encode())
