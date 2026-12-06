@@ -71,7 +71,12 @@ _KEYS = {
     "synoptic.windows.*": {"from_day", "to_day", "distance"},
     "synoptic.distance.*": {"weight", "scale", "box"},
     "synoptic.box": {"half_lat", "half_lon", "grid"},
-    "synoptic.tubing": {"central_radius", "radius_per_weight", "min_probability"},
+    "synoptic.tubing": {
+        "central_radius",
+        "radius_per_weight",
+        "min_probability",
+        "others_min_tubes",
+    },
 }
 # "surface": the fixed vector (t2m, rain, wind, low cloud) in every window;
 # "synoptic": distance variables chosen per day window (``synoptic`` section).
@@ -177,6 +182,9 @@ class ClusterConfig:
     # The distance is a sum over variables, so one variable of weight 1 spreads
     # members about sqrt(7) times less than the surface vector (weights 7).
     radius_per_weight: float | None = None
+    # Tubes below min_probability go to "others" when there are at least this
+    # many of them (surface: 2, a lone small tube stays; synoptic: 1).
+    others_min_tubes: int = 2
     fingerprint: str = ""
 
     def __post_init__(self) -> None:
@@ -186,6 +194,8 @@ class ClusterConfig:
             raise ValueError(f"precip_transform must be one of {TRANSFORMS}")
         if not 0 <= self.min_probability < 1:
             raise ValueError("min_probability must be in [0, 1)")
+        if self.others_min_tubes < 1:
+            raise ValueError("others_min_tubes must be >= 1")
         if not 0 < self.central_variance_fraction <= 1:
             raise ValueError("central_variance_fraction must be in (0, 1]")
         if not 0 <= self.decay_start < 1 or not 0 < self.decay_floor <= 1:
@@ -422,6 +432,7 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         payload["spread"] = [cfg.spread, cfg.single_when_empty]
         if cfg.radius_per_weight is not None:
             payload["radius_per_weight"] = cfg.radius_per_weight
+        payload["others_min_tubes"] = cfg.others_min_tubes
     raw = json.dumps(payload, sort_keys=True).encode()
     return hashlib.sha1(raw).hexdigest()[:12]
 
@@ -572,6 +583,7 @@ def synoptic(base: ClusterConfig, data: dict) -> ClusterConfig:
         ),
         central_radius=_opt_float(tubing.get("central_radius", base.central_radius)),
         radius_per_weight=_opt_float(tubing.get("radius_per_weight")),
+        others_min_tubes=int(tubing.get("others_min_tubes", base.others_min_tubes)),
         min_probability=float(tubing.get("min_probability", base.min_probability)),
         spread=bool(data.get("spread", True)),
         single_when_empty=bool(data.get("single_when_empty", True)),
