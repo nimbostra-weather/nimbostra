@@ -207,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     alone: dict[str, list[float]] = {m: [] for m in models}
     read_total_cold: list[float] = []
     read_total_warm: list[float] = []
+    read_box: list[float] = []  # box pass of the synoptic engine, within read all
     totals: list[float] = []
     steps: dict[str, list[float]] = {"align_ms": [], "cluster_ms": [], "summary_ms": []}
     quality = {_label(cfg): Quality() for cfg in configs} if run_surface else {}
@@ -226,6 +227,8 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.perf_counter()
             reads, errors = read_models(stores, lat, lon, box)
             read_total_warm.append((time.perf_counter() - t0) * 1000)
+            if box is not None and reads and any(r.box for r in reads):
+                read_box.append(reads[0].box_ms)
             for r in reads:
                 alone[r.model].append(read_model(stores[r.model], lat, lon).read_ms)
         if errors and show:
@@ -273,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
         print(_stats(f"read {m} alone", alone[m]))
     print(_stats("read all cold", read_total_cold))
     print(_stats("read all warm", read_total_warm))
+    if read_box:
+        print(_stats("  of which box (warm)", read_box))
     for name, values in steps.items():
         print(_stats(name, values))
     print(_stats("align+cluster+summary", totals))
@@ -325,7 +330,7 @@ def _print_synoptic(w: dict, point: Point, label: str) -> None:
     print(
         f"\n{point.name} ({point.kind}) {point.lat:.3f},{point.lon:.3f} {label} "
         f"{w['window']['start']}..{w['window']['end']}  {w['members']} members, "
-        f"variables {d['variables']} dropped {d['dropped']}"
+        f"variables {d['variables']} radius {d['radius']} dropped {d['dropped']}"
     )
     for m in w["excluded_models"]:
         print(f"  excluded {m['model']}: {m['reason']}")

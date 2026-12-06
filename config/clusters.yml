@@ -116,4 +116,10 @@ synoptic:
         mslp: {weight: 1.0, scale: 4.0, box: true}   # hPa
   # Box centred on the 1 degree tile of the point: every point of a tile shares it.
   box: {half_lat: 2.5, half_lon: 3.5, grid: 0.5}
-  tubing: {central_radius: 2.0, min_probability: 0.05}
+  # Central radius per window: radius_per_weight * sqrt(sum of the weights of
+  # the variables left in the distance). The distance is a sum over variables:
+  # the surface vector (weights 7) has radius 2 = 0.75 * sqrt(7); rain alone or
+  # mslp alone (weight 1) gets 0.75, rain + mslp (3) 1.3. First bench
+  # (2026-12-06): with a fixed radius 2, rain alone never split. Remove
+  # radius_per_weight for the fixed central_radius.
+  tubing: {central_radius: 2.0, radius_per_weight: 0.75, min_probability: 0.05}

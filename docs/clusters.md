@@ -642,6 +642,17 @@ moteur surface, qui ne change pas.
 | J+2 à J+4 | pluie 3 h (poids 2), mslp (poids 1, échelle 3 hPa) | point ; boîte |
 | J+5 à J+7 | mslp (poids 1, échelle 4 hPa) | boîte |
 
+- **Rayon par fenêtre** (`synoptic.tubing.radius_per_weight`, 0,75) :
+  rayon central = 0,75 × √(somme des poids des variables restées dans la
+  distance). La distance est une somme sur les variables : le vecteur
+  surface (poids 7) a le rayon 2 ≈ 0,75 × √7, la pluie seule ou la mslp
+  seule (poids 1) ont 0,75, pluie + mslp (poids 3) 1,3, et 0,75 si la pluie
+  sort d'une fenêtre sèche. Premier banc (2026-12-06, IFS-ENS + PEARP) :
+  avec un rayon fixe de 2, la pluie seule ne séparait jamais les membres
+  (17 cas pluvieux, toujours un cluster). Sans `radius_per_weight`, le
+  rayon fixe `central_radius` s'applique. Le banc affiche le rayon de
+  chaque fenêtre et le temps de la lecture de boîte (« of which box »).
+
 z500 rejoindra les variables de boîte en tranche 2 (ingestion). Échelles
 fixes par fenêtre pour commencer (choix de Lionel), à mesurer au banc.
 

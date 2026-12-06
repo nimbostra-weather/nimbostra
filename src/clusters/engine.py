@@ -89,6 +89,8 @@ class ModelRead:
     read_ms: float = 0.0
     # Box variables (``read_models`` with a ``BoxPlan``): (member, time, point).
     box: dict[str, np.ndarray] = field(default_factory=dict)
+    # Time of the box pass alone (part of ``read_ms``; 0 without a box).
+    box_ms: float = 0.0
 
     @property
     def ensemble(self) -> bool:
@@ -831,7 +833,7 @@ def cluster_point(
             w,
             fraction=config.central_variance_fraction,
             max_std=config.central_std,
-            radius=config.central_radius,
+            radius=config.window_radius(feats.variables, variables),
         )
     t2 = time.perf_counter()
     timing["cluster_ms"] = (t2 - t1) * 1000
@@ -1086,7 +1088,8 @@ def read_models(
     Every chunk of every model is fetched in one concurrent pass of Zarr's
     event loop (``point.reader.read_many``): the file reads and decompressions
     overlap. Python threads gave no gain, Zarr serialising them on its loop.
-    ``read_ms`` of each read is then the time of the whole pass.
+    ``read_ms`` of each read is then the time of the whole pass, ``box_ms``
+    that of the box pass in it.
 
     With ``box``, a second pass reads its variables on the box for every model
     whose run lasts past ``box.after`` (``ModelRead.box``); a model whose box
@@ -1111,7 +1114,9 @@ def read_models(
             box_reqs.append(
                 BoxRequest(req.source, name, req.run, box.lats, box.lons, box.variables)
             )
+    t_box = time.perf_counter()
     boxes = {b.model: b for b in read_boxes(box_reqs) if not isinstance(b, Exception)}
+    box_ms = (time.perf_counter() - t_box) * 1000 if box_reqs else 0.0
     read_ms = (time.perf_counter() - t0) * 1000
     reads = []
     for name, res in zip(names, results, strict=True):
@@ -1119,6 +1124,7 @@ def read_models(
             errors[name] = res
             continue
         r = _model_read(res, read_ms)
+        r.box_ms = box_ms
         b = boxes.get(name)
         if b is not None:
             r.box = {k: np.asarray(v, dtype=float) for k, v in b.series.items()}
