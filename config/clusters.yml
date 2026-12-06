@@ -91,3 +91,29 @@ tubing:
 # the IFS deterministic forecast at 0.25°. Dropped when `ifs` is used.
 duplicates:
   ifs-ens: {member: 0, when: ifs}
+
+# Synoptic engine (docs/clusters.md, "Moteur synoptique"): same families,
+# windows and member weights, but the distance variables depend on the day
+# window and avoid fields tied to the model's topography (t2m, low cloud).
+# J and J+1: rain only (a dry window gives a single cluster); J+2 to J+4:
+# rain and mean sea level pressure on a box; J+5 to J+7: pressure only.
+# z500 joins the box variables once ingested (tranche 2). Scales fixed per
+# window (Lionel, 2026-12-06), to measure with the bench.
+synoptic:
+  windows:
+    - from_day: 0
+      to_day: 1
+      distance:
+        precip3h: {weight: 1.0, scale: 1.0}
+    - from_day: 2
+      to_day: 4
+      distance:
+        precip3h: {weight: 2.0, scale: 1.0}
+        mslp: {weight: 1.0, scale: 3.0, box: true}   # hPa
+    - from_day: 5
+      to_day: 7
+      distance:
+        mslp: {weight: 1.0, scale: 4.0, box: true}   # hPa
+  # Box centred on the 1 degree tile of the point: every point of a tile shares it.
+  box: {half_lat: 2.5, half_lon: 3.5, grid: 0.5}
+  tubing: {central_radius: 2.0, min_probability: 0.05}

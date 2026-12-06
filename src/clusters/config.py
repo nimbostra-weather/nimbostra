@@ -29,7 +29,7 @@ CENTERINGS = ("none", "family")
 # Parameters of the cluster means that can get a multiplier per model or
 # family (``variable_weights`` of means.yml). ``wind`` covers u10/v10, so speed and direction
 # are averaged with the same weights; ``precip`` the 3 h and hourly amounts.
-AVERAGING_VARIABLES = ("t2m", "precip", "wind", "gust", "lcc", "tcc")
+AVERAGING_VARIABLES = ("t2m", "precip", "wind", "gust", "lcc", "tcc", "mslp")
 # Series field of the engines -> averaging parameter.
 FIELD_PARAMETER = {
     "t2m": "t2m",
@@ -40,6 +40,7 @@ FIELD_PARAMETER = {
     "gust": "gust",
     "lcc": "lcc",
     "tcc": "tcc",
+    "mslp_point": "mslp",
 }
 # Keys accepted in clusters.yml ("") and means.yml ("means"), by section (anything else is an error: a typo
 # must not be silently ignored).
@@ -54,6 +55,7 @@ _KEYS = {
         "distance",
         "tubing",
         "duplicates",
+        "synoptic",
     },
     "families.*": {"weight", "models"},
     "means": {"deterministic_boost", "interpolated_weight", "family_weights", "variable_weights"},
@@ -64,13 +66,42 @@ _KEYS = {
     "distance.variables.*": {"weight", "scale"},
     "tubing": {"central_radius", "central_std", "central_variance_fraction", "min_probability"},
     "duplicates.*": {"member", "when"},
+    "synoptic": {"windows", "box", "tubing", "spread", "single_when_empty"},
+    "synoptic.windows.*": {"from_day", "to_day", "distance"},
+    "synoptic.distance.*": {"weight", "scale", "box"},
+    "synoptic.box": {"half_lat", "half_lon", "grid"},
+    "synoptic.tubing": {"central_radius", "min_probability"},
 }
+# "surface": the fixed vector (t2m, rain, wind, low cloud) in every window;
+# "synoptic": distance variables chosen per day window (``synoptic`` section).
+ENGINES = ("surface", "synoptic")
 
 
 @dataclass(frozen=True)
 class DistanceVariable:
     weight: float
     scale: float
+    # Read on a box of grid points around the point (``BoxSpec``), not at the point.
+    box: bool = False
+
+
+@dataclass(frozen=True)
+class DayVariables:
+    """Distance variables of the windows whose first day is in [from_day, to_day]."""
+
+    from_day: int
+    to_day: int
+    variables: dict[str, DistanceVariable]
+
+
+@dataclass(frozen=True)
+class BoxSpec:
+    """Box of the box variables: centred on the 1 degree tile of the point,
+    +/- ``half_lat`` and ``half_lon`` degrees, sampled every ``grid`` degrees."""
+
+    half_lat: float = 2.5
+    half_lon: float = 3.5
+    grid: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -131,6 +162,14 @@ class ClusterConfig:
     min_probability: float = 0.05
     # model -> (member number, model whose presence makes it a duplicate)
     duplicates: dict[str, tuple[int, str]] = field(default_factory=lambda: {"ifs-ens": (0, "ifs")})
+    engine: str = "surface"
+    # Synoptic engine: distance variables per day window (empty: ``variables``
+    # everywhere), box of the box variables, spread and bimodality in the
+    # cluster series, one cluster when no distance variable is left (dry window).
+    day_variables: tuple[DayVariables, ...] = ()
+    box: BoxSpec = field(default_factory=BoxSpec)
+    spread: bool = False
+    single_when_empty: bool = False
     fingerprint: str = ""
 
     def __post_init__(self) -> None:
@@ -156,9 +195,20 @@ class ClusterConfig:
             raise ValueError("windows: min_coverage in (0, 1]")
         if not self.window_steps or any(s <= 0 or 24 % s for s in self.window_steps):
             raise ValueError("windows: steps must divide 24 h")
-        for name, v in self.variables.items():
-            if v.weight < 0 or v.scale <= 0:
-                raise ValueError(f"distance variable {name}: weight >= 0 and scale > 0")
+        if self.engine not in ENGINES:
+            raise ValueError(f"engine must be one of {ENGINES}")
+        groups = [("distance", self.variables)]
+        for d in self.day_variables:
+            if not 0 <= d.from_day <= d.to_day:
+                raise ValueError("synoptic windows: 0 <= from_day <= to_day")
+            groups.append((f"synoptic days {d.from_day}-{d.to_day}", d.variables))
+        for where, variables in groups:
+            for name, v in variables.items():
+                if v.weight < 0 or v.scale <= 0:
+                    raise ValueError(f"{where} variable {name}: weight >= 0 and scale > 0")
+        b = self.box
+        if b.half_lat <= 0 or b.half_lon <= 0 or b.grid <= 0:
+            raise ValueError("box: half_lat, half_lon and grid must be positive")
         seen: set[str] = set()
         for name, (weight, models) in self.families.items():
             if weight < 0 or not models or seen & set(models):
@@ -221,6 +271,19 @@ class ClusterConfig:
     def averaging_is_default(self) -> bool:
         """True when the means use no family or variable factor (all 1)."""
         return not _averaging_payload(self)
+
+    def variables_for(self, days: list[int]) -> dict[str, DistanceVariable]:
+        """Distance variables of a window starting on local day ``days[0]`` (0 = J)."""
+        for d in self.day_variables:
+            if d.from_day <= days[0] <= d.to_day:
+                return d.variables
+        return self.variables
+
+    @property
+    def box_variables(self) -> frozenset[str]:
+        """Every variable read on a box, in any window."""
+        groups = [self.variables, *(d.variables for d in self.day_variables)]
+        return frozenset(n for g in groups for n, v in g.items() if v.box and v.weight > 0)
 
     @property
     def criterion(self) -> str:
@@ -331,6 +394,14 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         # Only when set: the fingerprint of a file without (or with neutral)
         # averaging factors is the one it had before they existed.
         payload["averaging"] = averaging
+    if cfg.engine != "surface":  # the surface fingerprint stays what it was
+        payload["engine"] = cfg.engine
+        payload["days"] = [
+            [d.from_day, d.to_day, {k: [v.weight, v.scale, v.box] for k, v in d.variables.items()}]
+            for d in cfg.day_variables
+        ]
+        payload["box"] = [cfg.box.half_lat, cfg.box.half_lon, cfg.box.grid]
+        payload["spread"] = [cfg.spread, cfg.single_when_empty]
     raw = json.dumps(payload, sort_keys=True).encode()
     return hashlib.sha1(raw).hexdigest()[:12]
 
@@ -444,17 +515,65 @@ def from_dict(data: dict, means: dict | None = None) -> ClusterConfig:
     return ClusterConfig(**kwargs)
 
 
+def _distance_variables(data, where: str) -> dict[str, DistanceVariable]:
+    out = {}
+    for name, v in _check_keys_any(data, where).items():
+        v = _check_keys(v, "synoptic.distance.*", f"{where}.{name}")
+        out[name] = DistanceVariable(
+            float(v.get("weight", 1.0)), float(v["scale"]), bool(v.get("box", False))
+        )
+    return out
+
+
+def synoptic(base: ClusterConfig, data: dict) -> ClusterConfig:
+    """The synoptic engine: ``base`` (families, windows, weights) with the
+    ``synoptic`` section's distance variables per day window, box and tubing."""
+    from dataclasses import replace
+
+    data = _check_keys(data, "synoptic")
+    windows = data.get("windows") or []
+    if not isinstance(windows, list) or not windows:
+        raise ValueError("synoptic.windows: a list of at least one window")
+    days = []
+    for k, w in enumerate(windows):
+        w = _check_keys(w, "synoptic.windows.*", f"synoptic.windows[{k}]")
+        variables = _distance_variables(w.get("distance"), f"synoptic.windows[{k}].distance")
+        days.append(DayVariables(int(w["from_day"]), int(w["to_day"]), variables))
+    box = _check_keys(data.get("box"), "synoptic.box")
+    tubing = _check_keys(data.get("tubing"), "synoptic.tubing")
+    return replace(
+        base,
+        engine="synoptic",
+        day_variables=tuple(days),
+        box=BoxSpec(
+            float(box.get("half_lat", 2.5)),
+            float(box.get("half_lon", 3.5)),
+            float(box.get("grid", 0.5)),
+        ),
+        central_radius=_opt_float(tubing.get("central_radius", base.central_radius)),
+        min_probability=float(tubing.get("min_probability", base.min_probability)),
+        spread=bool(data.get("spread", True)),
+        single_when_empty=bool(data.get("single_when_empty", True)),
+        fingerprint="",
+    )
+
+
 def _read_yaml(p: Path) -> dict:
     return yaml.safe_load(p.read_text()) or {}
 
 
-def load(path: Path | str | None = None, means: Path | str | None = None) -> ClusterConfig:
+def load(
+    path: Path | str | None = None, means: Path | str | None = None, engine: str = "surface"
+) -> ClusterConfig:
     """Parameters from ``path`` (default ``config/clusters.yml``) and ``means``.
 
     ``means`` defaults to ``means.yml`` next to ``path``; absent, the means
     are neutral (boost 3, smoothed hourly values 0.5, every factor 1).
-    Without any file, the defaults of ``ClusterConfig``.
+    Without any file, the defaults of ``ClusterConfig``. ``engine="synoptic"``
+    applies the clusters file's ``synoptic`` section (``synoptic``).
     """
+    if engine not in ENGINES:
+        raise ValueError(f"engine must be one of {ENGINES}")
     p = Path(path) if path is not None else DEFAULT_PATH
     if not p.exists():
         if path is not None:
@@ -463,4 +582,10 @@ def load(path: Path | str | None = None, means: Path | str | None = None) -> Clu
     m = Path(means) if means is not None else p.with_name(MEANS_NAME)
     if means is not None and not m.exists():
         raise FileNotFoundError(m)
-    return from_dict(_read_yaml(p), _read_yaml(m) if m.exists() else None)
+    data = _read_yaml(p)
+    base = from_dict(data, _read_yaml(m) if m.exists() else None)
+    if engine == "synoptic":
+        if not data.get("synoptic"):
+            raise ValueError(f"{p}: no synoptic section")
+        return synoptic(base, data["synoptic"])
+    return base

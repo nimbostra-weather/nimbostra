@@ -504,6 +504,120 @@ def read_many(requests: Sequence[PointRequest]) -> list[PointData | Exception]:
     return out
 
 
+@dataclass
+class BoxRequest:
+    """Every member of some variables on a box of target points (``read_boxes``)."""
+
+    source: OpenRun
+    model: str
+    run: datetime
+    lats: np.ndarray  # target latitudes, ascending
+    lons: np.ndarray  # target longitudes, ascending
+    variables: Iterable[str]
+
+
+@dataclass
+class BoxData:
+    """Values on the box: ``series[name]`` is (member, time, lat x lon), row-major
+    over (``lats``, ``lons``); NaN at target points outside the model grid."""
+
+    model: str
+    run: datetime
+    times: list[datetime]
+    members: list[int]
+    lats: np.ndarray
+    lons: np.ndarray
+    series: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _axis_interp(axis: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lower index, fraction and validity of each target ``x`` on an ascending axis."""
+    eps = 1e-9
+    ok = (x >= axis[0] - eps) & (x <= axis[-1] + eps)
+    i = np.clip(np.searchsorted(axis, x, side="right") - 1, 0, axis.size - 2)
+    frac = np.clip((x - axis[i]) / (axis[i + 1] - axis[i]), 0.0, 1.0)
+    return i, frac, ok
+
+
+def _box_plan(req: BoxRequest) -> tuple[BoxData, list, list[tuple[zarr.Array, tuple]], tuple]:
+    src = req.source
+    if src.cells is not None:
+        raise OutOfDomain(f"{req.model}: box reads need a regular grid")
+    if src.lats.size < 2 or src.lons.size < 2:
+        raise OutOfDomain(f"{req.model}: grid too small")
+    lats, lons = np.asarray(req.lats, dtype=float), np.asarray(req.lons, dtype=float)
+    i, fy, oky = _axis_interp(src.lats, lats)
+    j, fx, okx = _axis_interp(src.lons, lons)
+    if not oky.any() or not okx.any():
+        raise OutOfDomain(f"{req.model}: box outside the grid")
+    rows = np.unique(np.concatenate([i[oky], i[oky] + 1]))
+    cols = np.unique(np.concatenate([j[okx], j[okx] + 1]))
+    times = [req.run + timedelta(seconds=int(x)) for x in src.seconds]
+    data = BoxData(req.model, req.run, times, list(src.members), lats, lons)
+    field_dims = ("member", "time", "lat", "lon")
+    names, items = [], []
+    for name in req.variables:
+        arr = src.arrays.get(name)
+        if arr is None or src.dims[name] != field_dims:
+            continue
+        names.append(name)
+        items.append((arr, (slice(None), slice(None), rows, cols)))
+    geo = (
+        np.searchsorted(rows, i),
+        np.searchsorted(rows, np.minimum(i + 1, rows[-1])),
+        fy,
+        oky,
+        np.searchsorted(cols, j),
+        np.searchsorted(cols, np.minimum(j + 1, cols[-1])),
+        fx,
+        okx,
+    )
+    return data, names, items, geo
+
+
+def _box_finish(data: BoxData, names: list, blocks: list[np.ndarray], geo: tuple) -> BoxData:
+    r0, r1, fy, oky, c0, c1, fx, okx = geo
+    r0, r1 = np.where(oky, r0, 0), np.where(oky, r1, 0)
+    c0, c1 = np.where(okx, c0, 0), np.where(okx, c1, 0)
+    for name, block in zip(names, blocks, strict=True):
+        b = np.asarray(block, dtype=float)  # (member, time, rows, cols)
+        lat = b[:, :, r0, :] * (1 - fy)[:, None] + b[:, :, r1, :] * fy[:, None]
+        v = lat[..., c0] * (1 - fx) + lat[..., c1] * fx  # (member, time, ny, nx)
+        v[:, :, ~oky, :] = np.nan
+        v[:, :, :, ~okx] = np.nan
+        data.series[name] = v.reshape(v.shape[0], v.shape[1], -1).astype(np.float32)
+    return data
+
+
+def read_boxes(requests: Sequence[BoxRequest]) -> list[BoxData | Exception]:
+    """Bilinear values on target boxes, every chunk fetched in one concurrent pass.
+
+    Only the grid rows and columns around the target points are selected
+    (orthogonal selection), so a coarse box over a fine grid reads few chunks
+    in latitude and longitude, every member and lead time of each. A request
+    on an unstructured grid (ICON) or wholly outside the grid gets
+    ``OutOfDomain`` in the result; a variable the store lacks is left out.
+    """
+    plans: list = []
+    for req in requests:
+        try:
+            plans.append(_box_plan(req))
+        except OutOfDomain as exc:
+            plans.append(exc)
+    items = [it for p in plans if not isinstance(p, Exception) for it in p[2]]
+    blocks = fetch(items)
+    out: list[BoxData | Exception] = []
+    k = 0
+    for p in plans:
+        if isinstance(p, Exception):
+            out.append(p)
+            continue
+        data, names, its, geo = p
+        out.append(_box_finish(data, names, blocks[k : k + len(its)], geo))
+        k += len(its)
+    return out
+
+
 def read_raw(
     source: OpenRun | zarr.Group,
     model: str,

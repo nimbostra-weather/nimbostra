@@ -621,6 +621,63 @@ Seule `mslp` est donc utilisable tout de suite, et pas pour AROME : la
 sortir de la distance pour AROME ou ingérer les niveaux pression serait
 une nouvelle décision.
 
+## Moteur synoptique (tranche 1)
+
+Second moteur, **en parallèle** du moteur actuel (« surface »), décidé par
+Lionel le 2026-12-06 (document de conception « Moteur de clusters
+synoptique »). Il définit les scénarios avec des variables peu dépendantes
+du relief des modèles, pour qu'un modèle ne forme plus seul un cluster à
+cause d'un désaccord sur la t2m corrigée d'altitude ou la nébulosité basse.
+Les moyennes de toutes les variables sont ensuite calculées par cluster,
+comme dans le moteur surface.
+
+Paramètres : section `synoptic` de `config/clusters.yml` (familles, fenêtres
+par jour, couverture et poids de membres repris du reste du fichier).
+`config.load(engine="synoptic")` la lit ; l'empreinte diffère de celle du
+moteur surface, qui ne change pas.
+
+| Fenêtre (premier jour) | Variables de distance | Lecture |
+|------------------------|-----------------------|---------|
+| J et J+1 | pluie 3 h (poids 1) | point |
+| J+2 à J+4 | pluie 3 h (poids 2), mslp (poids 1, échelle 3 hPa) | point ; boîte |
+| J+5 à J+7 | mslp (poids 1, échelle 4 hPa) | boîte |
+
+z500 rejoindra les variables de boîte en tranche 2 (ingestion). Échelles
+fixes par fenêtre pour commencer (choix de Lionel), à mesurer au banc.
+
+- **Fenêtre sans variable** (J-J+1 sec partout) : un seul cluster de
+  probabilité 1, `distance.single` l'indique. Le moteur surface, lui,
+  renvoie toujours une erreur dans ce cas.
+- **Boîte** (`box`) : ±2,5° de latitude, ±3,5° de longitude, pas de 0,5°,
+  centrée sur la tuile de 1° du point : tous les points d'une tuile ont la
+  même boîte. Valeurs bilinéaires (`point.reader.read_boxes`), seules les
+  lignes et colonnes de grille utiles sont lues. Un point de boîte hors de
+  la grille stockée (domaine France + 100 km) est NaN et sort de la distance
+  pour tous les membres ; la distance d'une variable de boîte est la moyenne
+  sur les couples (point, pas) valides.
+- La boîte n'est lue que pour les modèles dont le run dure au moins 75 %
+  d'un jour au-delà du début de la première fenêtre à boîte (`box_plan`) :
+  AROME-PE et ICON ne sont pas lus pour rien.
+- Un modèle sans la variable de boîte (grille ICON non structurée, AROME
+  0,01° sans mslp, run trop court) est **écarté de la fenêtre**
+  (`excluded_models`, raison « no mslp on the box ») au lieu de faire sortir
+  la variable de la distance.
+- **Sortie** : `engine: "synoptic"` dans la réponse et chaque fenêtre ;
+  chaque série d'un cluster de plus d'un membre porte `spread` (quantiles
+  pondérés p10, p50, p90 par pas) ; `cloud_l` et `cloud_total` portent
+  `prob_above_50` et `bimodal` (au moins 25 % du poids sous 20 % de nuages
+  et 25 % au-dessus de 60 %) : par anticyclone, le cluster unique de J-J+1
+  peut mêler stratus et soleil, et la moyenne ne décrit alors ni l'un ni
+  l'autre. Série `pressure_msl` (hPa, au point) en plus.
+- **Banc** : `python -m clusters.bench --engine synoptic` (ou `both`) calcule
+  les fenêtres par jour comme l'API et compte clusters, probabilité centrale
+  et clusters d'une seule famille par type de fenêtre.
+- Pas encore de route d'API (tranche 4 : `engine=synoptic` sur
+  `/v1/clusters/point`).
+- Moyennes, quantiles et parts nuageuses utilisent les poids de
+  `config/means.yml`, communs aux deux moteurs (`mean_weights`) ; la série
+  `pressure_msl` prend le multiplicateur `mslp` de `variable_weights`.
+
 ## Choix ouverts (résumé)
 
 1. Critère du cluster central : rayon absolu 2 retenu (2026-12-04), à
