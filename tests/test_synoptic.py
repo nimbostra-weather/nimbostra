@@ -43,6 +43,28 @@ def test_synoptic_section_loads_with_day_windows():
     assert syn.families == surface.families and syn.until_day == surface.until_day
 
 
+def test_window_radius_grows_with_the_distance_weights():
+    syn = config.load(engine="synoptic")
+    assert syn.radius_per_weight == pytest.approx(0.75)
+    j3 = syn.variables_for([3])
+    assert syn.window_radius(["precip3h"], syn.variables_for([0])) == pytest.approx(0.75)
+    assert syn.window_radius(["precip3h", "mslp"], j3) == pytest.approx(0.75 * 3**0.5)
+    assert syn.window_radius(["mslp"], j3) == pytest.approx(0.75)  # rain left: dry
+    assert syn.window_radius([], j3) == syn.central_radius
+    # surface engine: fixed radius whatever the variables
+    surface = config.load()
+    assert surface.radius_per_weight is None
+    assert surface.window_radius(["t2m"]) == surface.central_radius == 2.0
+    # without radius_per_weight, the synoptic engine keeps the fixed radius
+    from dataclasses import replace
+
+    fixed = replace(syn, radius_per_weight=None, fingerprint="")
+    assert fixed.window_radius(["mslp"], j3) == 2.0
+    assert fixed.fingerprint != syn.fingerprint
+    with pytest.raises(ValueError):
+        replace(syn, radius_per_weight=0.0, fingerprint="")
+
+
 def test_synoptic_config_rejects_bad_windows(tmp_path):
     p = tmp_path / "w.yml"
     p.write_text("synoptic:\n  windows: []\n")
@@ -126,6 +148,9 @@ def test_read_models_reads_the_box_of_long_runs_only(tmp_path):
     assert by["ifs-ens"].box["mslp"].shape == (2, 41, 6)
     assert by["arome-pe"].box == {}
     assert by["ifs-ens"].series["mslp"].shape == (2, 41)  # mslp at the point too
+    assert by["ifs-ens"].box_ms > 0 and by["ifs-ens"].box_ms <= by["ifs-ens"].read_ms
+    reads, _ = read_models({"ifs-ens": long}, 45.6, 6.4)
+    assert reads[0].box_ms == 0.0
 
 
 def test_box_plan_starts_at_the_first_box_window():
@@ -181,12 +206,16 @@ def test_synoptic_days_single_dry_cluster_then_pressure_scenarios():
     assert j3["distance"]["variables"] == ["mslp"]  # rain dry: pressure decides
     assert [e["model"] for e in j3["excluded_models"]] == ["arpege"]
     assert "no mslp on the box" in j3["excluded_models"][0]["reason"]
+    # Two scenarios 12 hPa apart: the mean (1009.8 hPa) lies between them, no
+    # member within the radius (0.75): the central cluster keeps the closest
+    # member only (at least one), the two scenarios are the tubes.
     probs = sorted(c["probability"] for c in j3["clusters"])
-    assert len(j3["clusters"]) == 2 and probs == pytest.approx([0.4, 0.6])
+    assert probs == pytest.approx([0.02, 0.4, 0.58])
     msl = j3["clusters"][j3["most_likely"]]["series"]["pressure_msl"]["values"]
     assert msl[0] == pytest.approx(1005.0)
     j6 = next(w for w in body["windows"] if w["days"] == [6])
     assert j6["distance"]["variables"] == ["mslp"]
+    assert j3["distance"]["radius"] == pytest.approx(0.75)
 
 
 def test_surface_engine_output_unchanged_by_synoptic_fields():

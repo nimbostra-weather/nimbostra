@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,7 +71,7 @@ _KEYS = {
     "synoptic.windows.*": {"from_day", "to_day", "distance"},
     "synoptic.distance.*": {"weight", "scale", "box"},
     "synoptic.box": {"half_lat", "half_lon", "grid"},
-    "synoptic.tubing": {"central_radius", "min_probability"},
+    "synoptic.tubing": {"central_radius", "radius_per_weight", "min_probability"},
 }
 # "surface": the fixed vector (t2m, rain, wind, low cloud) in every window;
 # "synoptic": distance variables chosen per day window (``synoptic`` section).
@@ -170,6 +171,12 @@ class ClusterConfig:
     box: BoxSpec = field(default_factory=BoxSpec)
     spread: bool = False
     single_when_empty: bool = False
+    # Synoptic engine: the central radius grows with the distance's weights,
+    # radius_per_weight * sqrt(sum of the weights of the variables left in the
+    # window's distance) instead of ``central_radius`` (None: fixed radius).
+    # The distance is a sum over variables, so one variable of weight 1 spreads
+    # members about sqrt(7) times less than the surface vector (weights 7).
+    radius_per_weight: float | None = None
     fingerprint: str = ""
 
     def __post_init__(self) -> None:
@@ -215,7 +222,7 @@ class ClusterConfig:
                 raise ValueError(f"family {name}: weight >= 0, models listed once")
             seen |= set(models)
         self._check_averaging()
-        for name in ("central_std", "central_radius"):
+        for name in ("central_std", "central_radius", "radius_per_weight"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -278,6 +285,17 @@ class ClusterConfig:
             if d.from_day <= days[0] <= d.to_day:
                 return d.variables
         return self.variables
+
+    def window_radius(
+        self, used: list[str], variables: dict[str, DistanceVariable] | None = None
+    ) -> float | None:
+        """Central radius of a window whose distance kept the variables ``used``
+        (of ``variables``, default ``self.variables``): ``central_radius``, or
+        ``radius_per_weight * sqrt(sum of their weights)`` when that is set."""
+        if self.radius_per_weight is None or self.central_radius is None or not used:
+            return self.central_radius
+        variables = self.variables if variables is None else variables
+        return self.radius_per_weight * math.sqrt(sum(variables[n].weight for n in used))
 
     @property
     def box_variables(self) -> frozenset[str]:
@@ -402,6 +420,8 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         ]
         payload["box"] = [cfg.box.half_lat, cfg.box.half_lon, cfg.box.grid]
         payload["spread"] = [cfg.spread, cfg.single_when_empty]
+        if cfg.radius_per_weight is not None:
+            payload["radius_per_weight"] = cfg.radius_per_weight
     raw = json.dumps(payload, sort_keys=True).encode()
     return hashlib.sha1(raw).hexdigest()[:12]
 
@@ -551,6 +571,7 @@ def synoptic(base: ClusterConfig, data: dict) -> ClusterConfig:
             float(box.get("grid", 0.5)),
         ),
         central_radius=_opt_float(tubing.get("central_radius", base.central_radius)),
+        radius_per_weight=_opt_float(tubing.get("radius_per_weight")),
         min_probability=float(tubing.get("min_probability", base.min_probability)),
         spread=bool(data.get("spread", True)),
         single_when_empty=bool(data.get("single_when_empty", True)),
