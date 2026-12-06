@@ -9,7 +9,7 @@ Routes:
   tubing over every served model, docs/clusters.md), computed on demand;
   ``engine=synoptic`` for the synoptic engine (rain, then sea-level pressure).
 
-Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``, ``icon-d2-eps`` with members
+Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``, ``gefs``, ``icon-d2-eps`` with members
 1 to 20, no control): both point routes return every member
 (``members`` and one list of values per member) unless ``member=`` picks one;
 a deterministic model has the single member 0.
@@ -17,9 +17,9 @@ a deterministic model has the single member 0.
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
 (comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``,
-``icon-d2``, ``icon-d2-eps``, ``gfs``).
+``icon-d2``, ``icon-d2-eps``, ``gfs``, ``gefs``).
 Every response names its data sources in ``attribution``: the CC BY 4.0
-terms of ECMWF (IFS) and DWD (ICON) require it, NOAA (GFS) asks for it.
+terms of ECMWF (IFS) and DWD (ICON) require it, NOAA (GFS, GEFS) asks for it.
 
 ICON-D2 and ICON-D2-EPS cover only part of France (north, east, centre) up to +48 h: a point
 outside its domain or less than 20 km from its edge is refused (422 on the
@@ -93,7 +93,7 @@ DWD_ATTRIBUTION = (
 # NOAA open data: free of use; NOAA asks for attribution and that modified data
 # are not presented as the original (AWS Open Data registry, NODD).
 NOAA_ATTRIBUTION = (
-    "Source : NOAA/NWS/NCEP (GFS), données ouvertes NOAA. "
+    "Source : NOAA/NWS/NCEP (GFS, GEFS), données ouvertes NOAA. "
     "Données recadrées, interpolées au point et converties d'unités par Nimbostra ; "
     "ce ne sont pas les données d'origine et la NOAA ne les cautionne pas."
 )
@@ -143,6 +143,7 @@ KNOWN_MODELS = {
         "icon-d2-eps", "ICON-D2-EPS (DWD)", "2.2 km", provider="dwd", ensemble=True
     ),
     "gfs": ModelInfo("gfs", "GFS (NOAA)", "0.25°", provider="noaa"),
+    "gefs": ModelInfo("gefs", "GEFS (NOAA)", "0.25°", provider="noaa", ensemble=True),
 }
 
 
@@ -432,8 +433,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model: Annotated[
             str,
             Query(
-                description="Modèle : arome, arpege, ifs, icon-d2, ou un ensemble "
-                "(ifs-ens, arome-pe, pearp, icon-d2-eps)"
+                description="Modèle : arome, arpege, ifs, icon-d2, gfs, ou un ensemble "
+                "(ifs-ens, arome-pe, pearp, icon-d2-eps, gefs)"
             ),
         ] = "arome",
         member: Member = None,

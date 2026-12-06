@@ -6,7 +6,7 @@ dossier de staging a le même format que celui de l'API Paquets. La lecture
 d'un point, l'API et les clusters sont communs
 (`/v1/forecast/point?model=gfs`). Aucune clé ni aucun compte n'est nécessaire.
 
-GEFS (ensemble, 31 membres) suivra dans une seconde tranche.
+GEFS (ensemble, 31 membres) : `docs/ingestion-gefs.md`.
 
 ## Source
 
@@ -113,7 +113,8 @@ court), `--workers`, `--rate`, `-v`.
 GFS entre dans la famille `gfs` (`config/clusters.yml`, avec GEFS à venir) et
 dans `family_weights` de `config/means.yml` (1, comme IFS). Ajouter `gfs` à
 `NIMBOSTRA_MODELS` le fait entrer dans les clusters : tant que GEFS n'est pas
-ingéré, GFS seul porte le poids de toute sa famille dans le tubing.
+ingéré, GFS seul porte le poids de toute sa famille dans le tubing ; avec
+GEFS, 1/32 par membre.
 
 ## Attribution
 
