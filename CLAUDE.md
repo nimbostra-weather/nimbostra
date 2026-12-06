@@ -13,8 +13,10 @@ Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
 - Zone : France + ~100 km. Horizon : J+5 à J+7.
 - Phase 1 : AROME(+ENS), ARPEGE(+PEARP), IFS(+ENS), ICON-D2(+EPS)
   (à la place d'ICON-EU, mis de côté le 2026-12-05 ; domaine partiel :
-  nord, est et centre de la France, +48 h ; exclu à < 20 km du bord).
-  Phase 2 : AIFS, GEFS. Phase 3 : ICON-CH.
+  nord, est et centre de la France, +48 h ; exclu à < 20 km du bord),
+  GFS(+GEFS) ajoutés le 2026-12-06 pour J+4 à J+7 (AWS NOAA, 4 runs,
+  +204 h ; lcc GEFS en 0,5° moyennée, gardée dans la distance).
+  Phase 2 : AIFS. Phase 3 : ICON-CH.
 - AROME en 0,01° ; runs 0/3/6/12/18z ; AROME-ENS 3/9/15/21z.
 - Stockage : un Zarr par modèle/run, deux groupes `surface`
   (member,time,lat,lon) et `pressure` (member,time,level,lat,lon).

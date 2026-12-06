@@ -1,4 +1,4 @@
-"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°, PEARP; ECMWF IFS) into Zarr.
+"""Convert one staged run (API Paquets AROME 0.01°, ARPEGE 0.1°, PEARP; ECMWF IFS; NOAA GFS) into Zarr.
 
 Input: a complete staging directory written by ``ingest.meteofrance_paquets``
 (``<raw>/<run tag>/<package>/<time>.grib2`` plus ``manifest.json``). Each file
@@ -292,6 +292,36 @@ IFS_VARIABLES: tuple[VarSpec, ...] = (
     VarSpec("orog", ("z",), "m", "static", type_of_level="surface", description="model orography"),
 )
 
+# NOAA GFS 0.25° (``ingest.noaa_opendata``), names checked on the real files
+# of 2026-12-06 12z: only the instantaneous cloud covers and the precipitation
+# accumulated since the run start are staged (the files also hold time means
+# and 6 h buckets under the same short names). The gust is instantaneous. The
+# orography is ``orog`` (HGT surface) at +0 h. ``gh`` at 500 hPa is staged but
+# not converted until the pressure group exists.
+GFS_VARIABLES: tuple[VarSpec, ...] = (
+    VarSpec("t2m", ("2t",), "degC", "instant", "heightAboveGround", 2, "2 m temperature"),
+    VarSpec("r2", ("2r",), "%", "instant", "heightAboveGround", 2, "2 m relative humidity"),
+    VarSpec("u10", ("10u",), "m s-1", "instant", "heightAboveGround", 10, "10 m eastward wind"),
+    VarSpec("v10", ("10v",), "m s-1", "instant", "heightAboveGround", 10, "10 m northward wind"),
+    VarSpec(
+        "gust10",
+        ("gust",),
+        "m s-1",
+        "instant",
+        "surface",
+        description="instantaneous wind gust at the lead time (not a maximum over the step)",
+    ),
+    VarSpec("precip_total", ("tp",), "mm", "accum", description="total precipitation per step"),
+    VarSpec("tcc", ("tcc",), "%", description="total cloud cover"),
+    VarSpec("lcc", ("lcc",), "%", description="low cloud cover"),
+    VarSpec("sp", ("sp",), "hPa", type_of_level="surface", description="surface pressure"),
+    VarSpec("mslp", ("prmsl",), "hPa", description="mean sea level pressure"),
+    VarSpec(
+        "orog", ("orog",), "m", "static", type_of_level="surface", description="model orography"
+    ),
+)
+GFS_REQUIRED = frozenset({"t2m", "u10", "v10", "precip_total", "orog"})
+
 # PEARP (ARPEGE ensemble, EURAT01 0.1°) files staged by ``ingest.pearp``: only
 # the 16 fields of ``pearp.PEARP_FIELDS``, short names checked with
 # ``pearp_fetch calibrate`` on the real +6 h file of 2026-11-30 12z. Rain and
@@ -360,6 +390,11 @@ ECMWF_ATTRS = {
     "license": "CC BY 4.0",
     "modifications": "cropped to France + ~100 km, accumulations per step, units converted",
 }
+NOAA_ATTRS = {
+    "source": "NOAA/NWS/NCEP open data (https://registry.opendata.aws/noaa-gfs-bdp-pds/)",
+    "license": "NOAA open data, attribution requested",
+    "modifications": "cropped to France + ~100 km, accumulations per step, units converted",
+}
 
 
 @dataclass(frozen=True)
@@ -387,6 +422,7 @@ PROFILES: dict[str, ConvertProfile] = {
     # Deterministic, 1 member: 32 x 32 chunks like AROME. No static package.
     "arome-ifs": ConvertProfile(AROME_IFS_VARIABLES, static_packages=frozenset()),
     "ifs": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS)),
+    "gfs": ConvertProfile(GFS_VARIABLES, required=GFS_REQUIRED, attrs=dict(NOAA_ATTRS)),
     # Members 1-50 from the GRIB ``number`` key, the control (``number`` 0) and
     # the orography from the ``control`` package.
     "ifs-ens": ConvertProfile(IFS_VARIABLES, attrs=dict(ECMWF_ATTRS), spatial_chunk=ENSEMBLE_CHUNK),

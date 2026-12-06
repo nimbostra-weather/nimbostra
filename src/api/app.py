@@ -17,9 +17,9 @@ a deterministic model has the single member 0.
 Run with ``uvicorn api.app:app`` from ``src``. Paths come from ``DATA_DIR``
 (environment or ``.env``), the served models from ``NIMBOSTRA_MODELS``
 (comma-separated, default ``arome,arpege``; add ``ifs``, ``ifs-ens``, ``arome-pe``, ``pearp``,
-``icon-d2``, ``icon-d2-eps``).
+``icon-d2``, ``icon-d2-eps``, ``gfs``).
 Every response names its data sources in ``attribution``: the CC BY 4.0
-terms of ECMWF (IFS) and DWD (ICON) require it.
+terms of ECMWF (IFS) and DWD (ICON) require it, NOAA (GFS) asks for it.
 
 ICON-D2 and ICON-D2-EPS cover only part of France (north, east, centre) up to +48 h: a point
 outside its domain or less than 20 km from its edge is refused (422 on the
@@ -90,10 +90,18 @@ DWD_ATTRIBUTION = (
     "(https://creativecommons.org/licenses/by/4.0/). "
     "Données recadrées, interpolées au point et converties d'unités par Nimbostra."
 )
+# NOAA open data: free of use; NOAA asks for attribution and that modified data
+# are not presented as the original (AWS Open Data registry, NODD).
+NOAA_ATTRIBUTION = (
+    "Source : NOAA/NWS/NCEP (GFS), données ouvertes NOAA. "
+    "Données recadrées, interpolées au point et converties d'unités par Nimbostra ; "
+    "ce ne sont pas les données d'origine et la NOAA ne les cautionne pas."
+)
 ATTRIBUTIONS = {
     "meteofrance": METEOFRANCE_ATTRIBUTION,
     "ecmwf": ECMWF_ATTRIBUTION,
     "dwd": DWD_ATTRIBUTION,
+    "noaa": NOAA_ATTRIBUTION,
 }
 
 Lat = Annotated[float, Query(ge=-90, le=90, description="Latitude en degrés décimaux")]
@@ -134,6 +142,7 @@ KNOWN_MODELS = {
     "icon-d2-eps": ModelInfo(
         "icon-d2-eps", "ICON-D2-EPS (DWD)", "2.2 km", provider="dwd", ensemble=True
     ),
+    "gfs": ModelInfo("gfs", "GFS (NOAA)", "0.25°", provider="noaa"),
 }
 
 

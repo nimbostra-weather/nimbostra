@@ -23,7 +23,7 @@ deterministic_boost: 3.0
 interpolated_weight: 0.5
 
 # Share of each family in the means, all parameters (Lionel, 2026-12-06).
-family_weights: {arome: 3.0, icon: 3.0, arpege: 2.0, ifs: 1.0}
+family_weights: {arome: 3.0, icon: 3.0, arpege: 2.0, ifs: 1.0, gfs: 1.0}
 
 # Per parameter, a multiplier per model or per family (a model's own value
 # wins over its family's). Multiplies family_weights: ICON lcc 3 x 3 = 9

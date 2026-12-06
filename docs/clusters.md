@@ -229,6 +229,11 @@ Poids effectifs dans le tubing, six modèles présents, sans décroissance
 | ARPEGE | ARPEGE + 35 PEARP = 36 | 1/36 ≈ 0,0278 | 1 |
 | IFS | IFS + 50 IFS-ENS (contrôle retiré) = 51 | 1/51 ≈ 0,0196 | 1 |
 | ICON | ICON-D2 + 20 ICON-D2-EPS = 21 | 1/21 ≈ 0,0476 | 1 |
+| GFS | GFS + 31 GEFS (contrôle GEFS compris, ce n'est pas GFS) = 32 | 1/32 ≈ 0,0313 | 1 |
+
+GFS est ingéré depuis le 2026-12-06 (`docs/ingestion-gfs.md`) ; tant que
+GEFS ne l'est pas, GFS seul porte tout le poids de sa famille (1), comme
+ARPEGE sans PEARP.
 
 ICON-D2 ne couvre qu'une partie de la France jusqu'à +48 h : hors de son
 domaine (ou à moins de 20 km du bord) la famille est absente
