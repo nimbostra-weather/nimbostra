@@ -36,6 +36,9 @@ def test_synoptic_section_loads_with_day_windows():
     assert set(syn.variables_for([3])) == {"precip3h", "mslp"}
     assert syn.variables_for([3])["mslp"].box
     assert list(syn.variables_for([6])) == ["mslp"]
+    # mslp scale grows with the lead time: 3 hPa J+2-J+3, 6 at J+4, 8 from J+5
+    assert [syn.variables_for([d])["mslp"].scale for d in (2, 3, 4, 5, 7)] == [3, 3, 6, 8, 8]
+    assert syn.others_min_tubes == 1 and surface.others_min_tubes == 2
     assert syn.box_variables == {"mslp"} and surface.box_variables == frozenset()
     assert syn.single_when_empty and syn.spread and not surface.spread
     assert syn.fingerprint != surface.fingerprint
@@ -135,6 +138,12 @@ def test_read_boxes_bilinear_and_outside_points(tmp_path):
     assert np.isnan(grid[:, :, 0, :]).all() and np.isnan(grid[:, :, :, 2]).all()
     far = read_boxes([BoxRequest(src, "ifs-ens", run, np.array([30.0]), np.array([0.0]), ["mslp"])])
     assert isinstance(far[0], OutOfDomain)
+    # from start on only; a run ending before start has no box
+    (late,) = read_boxes([BoxRequest(src, "ifs-ens", run, lats, lons, ["mslp"], run + 3 * H)])
+    assert late.times == [run + 3 * H, run + 6 * H] and late.series["mslp"].shape == (3, 2, 9)
+    assert np.allclose(late.series["mslp"], v[:, 1:], equal_nan=True)
+    gone = read_boxes([BoxRequest(src, "ifs-ens", run, lats, lons, ["mslp"], run + 9 * H)])
+    assert isinstance(gone[0], OutOfDomain)
 
 
 def test_read_models_reads_the_box_of_long_runs_only(tmp_path):
@@ -145,7 +154,11 @@ def test_read_models_reads_the_box_of_long_runs_only(tmp_path):
     reads, errors = read_models({"ifs-ens": long, "arome-pe": short}, 45.6, 6.4, plan)
     assert not errors
     by = {r.model: r for r in reads}
-    assert by["ifs-ens"].box["mslp"].shape == (2, 41, 6)
+    assert by["ifs-ens"].box["mslp"].shape == (2, 41, 6)  # no start: every time
+    late = BoxPlan(lats, lons, ("mslp",), after=RUN + 60 * H, start=RUN + 48 * H)
+    reads2, _ = read_models({"ifs-ens": long}, 45.6, 6.4, late)
+    assert reads2[0].box["mslp"].shape == (2, 25, 6)
+    assert reads2[0].box_times[0] == RUN + 48 * H and len(reads2[0].times) == 41
     assert by["arome-pe"].box == {}
     assert by["ifs-ens"].series["mslp"].shape == (2, 41)  # mslp at the point too
     assert by["ifs-ens"].box_ms > 0 and by["ifs-ens"].box_ms <= by["ifs-ens"].read_ms
@@ -160,6 +173,7 @@ def test_box_plan_starts_at_the_first_box_window():
     # J+2 starts on 2026-12-08 00 UTC; a run must last 75 % of that day
     assert plan.after == datetime(2026, 12, 8, 18, tzinfo=UTC)
     assert plan.variables == ("mslp",)
+    assert plan.start == datetime(2026, 12, 8, 0, tzinfo=UTC)
     assert box_plan(45.9, 6.1, config.load(), now) is None
 
 
@@ -253,3 +267,20 @@ def test_synoptic_cluster_series_carry_spread_and_bimodal_clouds():
     assert all(cloud["bimodal"]) and cloud["prob_above_50"][0] == 0.5
     assert cloud["spread"]["p10"][0] == 0.0 and cloud["spread"]["p90"][0] == 95.0
     assert "spread" in c["series"]["temperature"]
+
+
+def test_lone_small_tube_goes_to_others_in_the_synoptic_engine():
+    from dataclasses import replace
+
+    syn = config.load(engine="synoptic")
+    mslp = np.where(np.arange(1, 51) == 50, 1060.0, 1015.0)  # one member far away
+    reads = [_read("ifs-ens", range(1, 51), mslp=mslp)]
+
+    def j6(cfg):
+        body = cluster_days(reads, 45.9, 6.1, cfg, elevation=500.0, now=RUN + 4 * H).body
+        return next(w for w in body["windows"] if w["days"] == [6])
+
+    kinds = [c["kind"] for c in j6(syn)["clusters"]]
+    assert kinds == ["central", "others"]
+    kinds = [c["kind"] for c in j6(replace(syn, others_min_tubes=2, fingerprint=""))["clusters"]]
+    assert kinds == ["central", "tube"]

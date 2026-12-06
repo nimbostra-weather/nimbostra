@@ -514,6 +514,8 @@ class BoxRequest:
     lats: np.ndarray  # target latitudes, ascending
     lons: np.ndarray  # target longitudes, ascending
     variables: Iterable[str]
+    # Only the lead times from this one on (None: every lead time).
+    start: datetime | None = None
 
 
 @dataclass
@@ -553,7 +555,10 @@ def _box_plan(req: BoxRequest) -> tuple[BoxData, list, list[tuple[zarr.Array, tu
     rows = np.unique(np.concatenate([i[oky], i[oky] + 1]))
     cols = np.unique(np.concatenate([j[okx], j[okx] + 1]))
     times = [req.run + timedelta(seconds=int(x)) for x in src.seconds]
-    data = BoxData(req.model, req.run, times, list(src.members), lats, lons)
+    t0 = 0 if req.start is None else next((k for k, t in enumerate(times) if t >= req.start), None)
+    if t0 is None:
+        raise OutOfDomain(f"{req.model}: run ends before {req.start:%Y-%m-%dT%H:%MZ}")
+    data = BoxData(req.model, req.run, times[t0:], list(src.members), lats, lons)
     field_dims = ("member", "time", "lat", "lon")
     names, items = [], []
     for name in req.variables:
@@ -561,7 +566,7 @@ def _box_plan(req: BoxRequest) -> tuple[BoxData, list, list[tuple[zarr.Array, tu
         if arr is None or src.dims[name] != field_dims:
             continue
         names.append(name)
-        items.append((arr, (slice(None), slice(None), rows, cols)))
+        items.append((arr, (slice(None), slice(t0, None), rows, cols)))
     geo = (
         np.searchsorted(rows, i),
         np.searchsorted(rows, np.minimum(i + 1, rows[-1])),
@@ -594,7 +599,9 @@ def read_boxes(requests: Sequence[BoxRequest]) -> list[BoxData | Exception]:
 
     Only the grid rows and columns around the target points are selected
     (orthogonal selection), so a coarse box over a fine grid reads few chunks
-    in latitude and longitude, every member and lead time of each. A request
+    in latitude and longitude, every member of each, and the lead times from
+    ``start`` on (a chunk holds every lead time: this saves the
+    interpolation and the memory, not the chunk reads). A request
     on an unstructured grid (ICON) or wholly outside the grid gets
     ``OutOfDomain`` in the result; a variable the store lacks is left out.
     """

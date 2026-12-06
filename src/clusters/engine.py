@@ -89,6 +89,7 @@ class ModelRead:
     read_ms: float = 0.0
     # Box variables (``read_models`` with a ``BoxPlan``): (member, time, point).
     box: dict[str, np.ndarray] = field(default_factory=dict)
+    box_times: list[datetime] = field(default_factory=list)  # times of ``box``
     # Time of the box pass alone (part of ``read_ms``; 0 without a box).
     box_ms: float = 0.0
 
@@ -130,6 +131,8 @@ class BoxPlan:
     lons: np.ndarray
     variables: tuple[str, ...]
     after: datetime | None = None
+    # Start of the first window with a box variable: earlier times are not read.
+    start: datetime | None = None
 
 
 def box_grid(lat: float, lon: float, spec: BoxSpec) -> tuple[np.ndarray, np.ndarray]:
@@ -168,7 +171,7 @@ def box_plan(
     if after is None:
         return None
     lats, lons = box_grid(lat, lon, config.box)
-    return BoxPlan(lats, lons, tuple(sorted(names)), after)
+    return BoxPlan(lats, lons, tuple(sorted(names)), after, start)
 
 
 def read_model(store: RunStore, lat: float, lon: float) -> ModelRead:
@@ -389,7 +392,7 @@ def align_members(
         p = s.get("mslp")
         fields["mslp_point"] = None if p is None else align.instant(p, r.times, grid)
         for name in box_names:
-            fields[name] = _box_field(r.box[name][keep], r.times, grid)
+            fields[name] = _box_field(r.box[name][keep], r.box_times or r.times, grid)
         for name, values in fields.items():
             if values is None:
                 values = np.full((n, len(grid)), np.nan)
@@ -849,7 +852,8 @@ def cluster_point(
         if p < config.min_probability and p < best
     ]
     for tube, share in zip(tb.tubes, tube_shares, strict=True):
-        if config.min_probability > 0 and any(tube is t for t, _ in small) and len(small) > 1:
+        grouped = len(small) >= config.others_min_tubes
+        if config.min_probability > 0 and any(tube is t for t, _ in small) and grouped:
             continue
         ext = a.members[tube.extreme]
         clusters.append(
@@ -861,7 +865,7 @@ def cluster_point(
             }
             | summarise(tube.members, a, config, a.members)
         )
-    if len(small) > 1:
+    if small and len(small) >= config.others_min_tubes:
         # Tubes below min_probability are grouped: one "others" entry, shown
         # after the scenarios, with the extremes it gathers.
         idx = np.unique(np.concatenate([t.members for t, _ in small]))
@@ -1112,7 +1116,7 @@ def read_models(
                 continue
             req = by_name[name]
             box_reqs.append(
-                BoxRequest(req.source, name, req.run, box.lats, box.lons, box.variables)
+                BoxRequest(req.source, name, req.run, box.lats, box.lons, box.variables, box.start)
             )
     t_box = time.perf_counter()
     boxes = {b.model: b for b in read_boxes(box_reqs) if not isinstance(b, Exception)}
@@ -1128,6 +1132,7 @@ def read_models(
         b = boxes.get(name)
         if b is not None:
             r.box = {k: np.asarray(v, dtype=float) for k, v in b.series.items()}
+            r.box_times = list(b.times)
         reads.append(r)
     return reads, errors
 

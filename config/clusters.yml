@@ -105,15 +105,24 @@ synoptic:
       to_day: 1
       distance:
         precip3h: {weight: 1.0, scale: 1.0}
+    # mslp scales grow with the lead time, as the spread does: bench of
+    # 2026-12-06 (9 models, 16 points), 4 hPa split J+5-J+6 into 5-7 clusters
+    # (central 0.41-0.57), 6 hPa cut one deepening low into two tubes, 8 hPa
+    # gave <= 3 readable scenarios (central 0.87-0.90). Lionel's choice.
     - from_day: 2
-      to_day: 4
+      to_day: 3
       distance:
         precip3h: {weight: 2.0, scale: 1.0}
         mslp: {weight: 1.0, scale: 3.0, box: true}   # hPa
+    - from_day: 4   # alone: with 3 hPa, 5 clusters and central 0.57; to check
+      to_day: 4
+      distance:
+        precip3h: {weight: 2.0, scale: 1.0}
+        mslp: {weight: 1.0, scale: 6.0, box: true}   # hPa
     - from_day: 5
       to_day: 7
       distance:
-        mslp: {weight: 1.0, scale: 4.0, box: true}   # hPa
+        mslp: {weight: 1.0, scale: 8.0, box: true}   # hPa
   # Box centred on the 1 degree tile of the point: every point of a tile shares it.
   box: {half_lat: 2.5, half_lon: 3.5, grid: 0.5}
   # Central radius per window: radius_per_weight * sqrt(sum of the weights of
@@ -122,4 +131,10 @@ synoptic:
   # mslp alone (weight 1) gets 0.75, rain + mslp (3) 1.3. First bench
   # (2026-12-06): with a fixed radius 2, rain alone never split. Remove
   # radius_per_weight for the fixed central_radius.
-  tubing: {central_radius: 2.0, radius_per_weight: 0.75, min_probability: 0.05}
+  # others_min_tubes 1: a lone tube below min_probability goes to "others"
+  # too (1-2 wetter PEARP members at J+2, p 0.01, in 11 windows of 27).
+  tubing:
+    central_radius: 2.0
+    radius_per_weight: 0.75
+    min_probability: 0.05
+    others_min_tubes: 1

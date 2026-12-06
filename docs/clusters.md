@@ -639,8 +639,20 @@ moteur surface, qui ne change pas.
 | Fenêtre (premier jour) | Variables de distance | Lecture |
 |------------------------|-----------------------|---------|
 | J et J+1 | pluie 3 h (poids 1) | point |
-| J+2 à J+4 | pluie 3 h (poids 2), mslp (poids 1, échelle 3 hPa) | point ; boîte |
-| J+5 à J+7 | mslp (poids 1, échelle 4 hPa) | boîte |
+| J+2 et J+3 | pluie 3 h (poids 2), mslp (poids 1, échelle 3 hPa) | point ; boîte |
+| J+4 | pluie 3 h (poids 2), mslp (poids 1, échelle 6 hPa) | point ; boîte |
+| J+5 à J+7 | mslp (poids 1, échelle 8 hPa) | boîte |
+
+- **Échelles de mslp croissantes avec l'échéance**, comme la dispersion.
+  Banc du 2026-12-06 (9 modèles, 16 points) : à 4 hPa, J+5-J+6 donnait 5 à
+  7 clusters (central 0,41-0,57) ; à 6 hPa, un même creusement était coupé
+  en deux tubes ; à 8 hPa, au plus 3 scénarios lisibles (central
+  0,87-0,90). Choix de Lionel : 8 hPa de J+5 à J+7, J+4 à part à 6 hPa
+  (5 clusters et central 0,57 à 3 hPa), à revérifier au banc.
+- **Petit tube isolé** (`synoptic.tubing.others_min_tubes: 1`) : un tube
+  sous `min_probability` va dans « autres » même seul (1-2 membres PEARP
+  plus pluvieux à J+2, p = 0,01, dans 11 fenêtres sur 27). Le moteur
+  surface garde 2 (un petit tube seul reste un tube).
 
 - **Rayon par fenêtre** (`synoptic.tubing.radius_per_weight`, 0,75) :
   rayon central = 0,75 × √(somme des poids des variables restées dans la
@@ -652,6 +664,10 @@ moteur surface, qui ne change pas.
   (17 cas pluvieux, toujours un cluster). Sans `radius_per_weight`, le
   rayon fixe `central_radius` s'applique. Le banc affiche le rayon de
   chaque fenêtre et le temps de la lecture de boîte (« of which box »).
+- **Lecture de boîte à partir de la première fenêtre à boîte** (J+2) : les
+  échéances antérieures ne sont ni interpolées ni gardées en mémoire. Un
+  chunk contient toutes les échéances : les lectures de chunks, elles, ne
+  diminuent pas (93 ms médiane sur 167 ms au banc du 2026-12-06).
 
 z500 rejoindra les variables de boîte en tranche 2 (ingestion). Échelles
 fixes par fenêtre pour commencer (choix de Lionel), à mesurer au banc.
