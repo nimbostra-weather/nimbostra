@@ -16,10 +16,30 @@ families:
   # outside its domain the family is simply absent from the tubing.
   icon: {weight: 1.0, models: [icon-d2, icon-d2-eps]}
 
-# Extra factor on deterministic members when averaging a cluster (display
-# only: membership and probabilities are not affected). 1.0 = no boost.
-# Proposed 3.0: inside a cluster, AROME counts like 3 AROME-PE members.
-deterministic_boost: 3.0
+# Weights of the cluster MEANS (series shown for each cluster), applied after
+# the tubing: they never change which members form a cluster nor its
+# probability, only the mean values. Used by every cluster engine.
+# In a mean, a member weighs:
+#   tubing weight (family weight / members of the family, range decay)
+#   x averaging.families.<family>.weight                   (default 1)
+#   x deterministic_boost            (deterministic runs only, default 3)
+#   x averaging.variables.<parameter>.<family>             (default 1)
+# Every value must be > 0; families must be declared above; parameters:
+# t2m, precip (3 h and hourly), wind (speed and direction: u10 and v10),
+# gust, lcc, tcc. Factors of 1 change nothing, not even the cache key.
+averaging:
+  # Weight of a deterministic run relative to one member of its family's
+  # ensemble: at 3, AROME counts like 3 AROME-PE members (and AROME-IFS too).
+  deterministic_boost: 3.0
+  # Relative weight of the families in the means, and optionally a boost of
+  # their own. Example: ICON half as much as the others, its deterministic
+  # like 2 members:
+  #   icon: {weight: 0.5, deterministic_boost: 2.0}
+  families: {}
+  # Per parameter, a multiplier per family. Example: ICON is far better than
+  # AROME on low cloud (Lionel):
+  #   lcc: {icon: 2.0, arome: 0.5}
+  variables: {}
 
 # Weight decay at the end of a model's range: factor 1 until `start` (share of
 # the model's last lead time reached by the end of the window), then linear

@@ -19,6 +19,47 @@ DEFAULT_FAMILIES: dict[str, tuple[float, tuple[str, ...]]] = {
 }
 TRANSFORMS = ("sqrt", "log1p", "none")
 CENTERINGS = ("none", "family")
+# Parameters of the cluster means that can get a per-family multiplier
+# (``averaging.variables``). ``wind`` covers u10/v10, so speed and direction
+# are averaged with the same weights; ``precip`` the 3 h and hourly amounts.
+AVERAGING_VARIABLES = ("t2m", "precip", "wind", "gust", "lcc", "tcc")
+# Series field of the engines -> averaging parameter.
+FIELD_PARAMETER = {
+    "t2m": "t2m",
+    "precip3h": "precip",
+    "precip": "precip",
+    "u10": "wind",
+    "v10": "wind",
+    "gust": "gust",
+    "lcc": "lcc",
+    "tcc": "tcc",
+}
+# Keys accepted in weights.yml, by section (anything else is an error: a typo
+# must not be silently ignored).
+_KEYS = {
+    "": {
+        "families",
+        "averaging",
+        "range_decay",
+        "step_hours",
+        "window_hours",
+        "windows",
+        "hourly",
+        "distance",
+        "tubing",
+        "duplicates",
+    },
+    "families.*": {"weight", "models"},
+    "averaging": {"deterministic_boost", "families", "variables"},
+    "averaging.families.*": {"weight", "deterministic_boost"},
+    "range_decay": {"start", "floor"},
+    "windows": {"first_until_day", "until_day", "min_coverage", "steps"},
+    "hourly": {"until_day", "interpolated_weight", "timezone"},
+    "distance": {"centering", "precip_transform", "dry_threshold", "variables"},
+    "distance.variables.*": {"weight", "scale"},
+    "tubing": {"central_radius", "central_std", "central_variance_fraction", "min_probability"},
+    "duplicates.*": {"member", "when"},
+}
 
 
 @dataclass(frozen=True)
@@ -33,7 +74,14 @@ class ClusterConfig:
     families: dict[str, tuple[float, tuple[str, ...]]] = field(
         default_factory=lambda: dict(DEFAULT_FAMILIES)
     )
+    # Cluster means only (``averaging``): weight of a deterministic run
+    # relative to one member of its family, optionally per family.
     deterministic_boost: float = 3.0
+    family_boosts: dict[str, float] = field(default_factory=dict)
+    # Extra factor of a family in the means (relative weight of the families).
+    mean_family_weights: dict[str, float] = field(default_factory=dict)
+    # parameter (AVERAGING_VARIABLES) -> family -> multiplier in the means.
+    mean_variable_weights: dict[str, dict[str, float]] = field(default_factory=dict)
     decay_start: float = 0.75
     decay_floor: float = 0.5
     step_hours: int = 3
@@ -111,12 +159,58 @@ class ClusterConfig:
             if weight < 0 or not models or seen & set(models):
                 raise ValueError(f"family {name}: weight >= 0, models listed once")
             seen |= set(models)
+        self._check_averaging()
         for name in ("central_std", "central_radius"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive")
         if not self.fingerprint:
             object.__setattr__(self, "fingerprint", _fingerprint(self))
+
+    def _check_averaging(self) -> None:
+        def check(where: str, family: str, value: float) -> None:
+            if family not in self.families:
+                raise ValueError(
+                    f"{where}: unknown family {family!r} (declared: {', '.join(self.families)})"
+                )
+            if not value > 0:
+                raise ValueError(f"{where}.{family} must be > 0")
+
+        if not self.deterministic_boost > 0:
+            raise ValueError("averaging.deterministic_boost must be > 0")
+        for f, v in self.family_boosts.items():
+            check("averaging.families (deterministic_boost)", f, v)
+        for f, v in self.mean_family_weights.items():
+            check("averaging.families (weight)", f, v)
+        for var, by_family in self.mean_variable_weights.items():
+            if var not in AVERAGING_VARIABLES:
+                raise ValueError(
+                    f"averaging.variables: unknown parameter {var!r} "
+                    f"(one of {', '.join(AVERAGING_VARIABLES)})"
+                )
+            for f, v in by_family.items():
+                check(f"averaging.variables.{var}", f, v)
+
+    def mean_factor(self, model: str, deterministic: bool, field_name: str | None = None) -> float:
+        """Factor on a member's weight in the cluster means (never in the tubing).
+
+        family weight in the means x deterministic boost (deterministic runs
+        only) x the family's multiplier for the parameter of ``field_name``
+        (a series field such as ``lcc`` or ``precip3h``; None: no parameter).
+        """
+        family = self.family(model)
+        factor = self.mean_family_weights.get(family, 1.0)
+        if deterministic:
+            factor *= self.family_boosts.get(family, self.deterministic_boost)
+        if field_name is not None:
+            parameter = FIELD_PARAMETER.get(field_name, field_name)
+            factor *= self.mean_variable_weights.get(parameter, {}).get(family, 1.0)
+        return factor
+
+    @property
+    def averaging_is_default(self) -> bool:
+        """True when the means use only ``deterministic_boost`` (no family factor)."""
+        return not _averaging_payload(self)
 
     @property
     def criterion(self) -> str:
@@ -178,6 +272,27 @@ class ClusterConfig:
         return 1.0 - (1.0 - self.decay_floor) * x
 
 
+def _averaging_payload(cfg: ClusterConfig) -> dict:
+    """Averaging settings that change something: factors of 1 (or a family
+    boost equal to the global one) are left out, so that declaring them
+    keeps the fingerprint, hence the Redis cache, unchanged."""
+    out: dict = {}
+    boosts = {f: v for f, v in sorted(cfg.family_boosts.items()) if v != cfg.deterministic_boost}
+    if boosts:
+        out["boosts"] = boosts
+    families = {f: v for f, v in sorted(cfg.mean_family_weights.items()) if v != 1.0}
+    if families:
+        out["families"] = families
+    variables = {}
+    for var, by_family in sorted(cfg.mean_variable_weights.items()):
+        kept = {f: v for f, v in sorted(by_family.items()) if v != 1.0}
+        if kept:
+            variables[var] = kept
+    if variables:
+        out["variables"] = variables
+    return out
+
+
 def _fingerprint(cfg: ClusterConfig) -> str:
     payload = {
         "families": {k: [w, sorted(m)] for k, (w, m) in sorted(cfg.families.items())},
@@ -204,6 +319,11 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         "min_probability": cfg.min_probability,
         "duplicates": {k: list(v) for k, v in sorted(cfg.duplicates.items())},
     }
+    averaging = _averaging_payload(cfg)
+    if averaging:
+        # Only when set: the fingerprint of a file without (or with neutral)
+        # averaging factors is the one it had before they existed.
+        payload["averaging"] = averaging
     raw = json.dumps(payload, sort_keys=True).encode()
     return hashlib.sha1(raw).hexdigest()[:12]
 
@@ -216,14 +336,64 @@ def _opt_int(value) -> int | None:
     return None if value is None else int(value)
 
 
+def _check_keys(data, section: str, where: str | None = None) -> dict:
+    """``data`` as a mapping whose keys are all allowed for ``section``."""
+    where = where or section or "weights.yml"
+    data = _check_keys_any(data, where)
+    unknown = set(data) - _KEYS[section]
+    if unknown:
+        hint = ""
+        if section == "" and "deterministic_boost" in unknown:
+            hint = " (deterministic_boost moved to averaging.deterministic_boost)"
+        raise ValueError(
+            f"{where}: unknown key(s) {', '.join(sorted(map(str, unknown)))}{hint}; "
+            f"allowed: {', '.join(sorted(_KEYS[section]))}"
+        )
+    return data
+
+
+def _averaging_kwargs(data) -> dict:
+    averaging = _check_keys(data, "averaging")
+    kwargs: dict = {"deterministic_boost": float(averaging.get("deterministic_boost", 3.0))}
+    boosts: dict[str, float] = {}
+    weights: dict[str, float] = {}
+    for family, v in _check_keys_any(averaging.get("families"), "averaging.families").items():
+        entry = _check_keys(v, "averaging.families.*", f"averaging.families.{family}")
+        if "weight" in entry:
+            weights[family] = float(entry["weight"])
+        if "deterministic_boost" in entry:
+            boosts[family] = float(entry["deterministic_boost"])
+    variables: dict[str, dict[str, float]] = {}
+    for var, by_family in _check_keys_any(
+        averaging.get("variables"), "averaging.variables"
+    ).items():
+        by_family = _check_keys_any(by_family, f"averaging.variables.{var}")
+        variables[var] = {f: float(v) for f, v in by_family.items()}
+    return kwargs | {
+        "family_boosts": boosts,
+        "mean_family_weights": weights,
+        "mean_variable_weights": variables,
+    }
+
+
+def _check_keys_any(data, where: str) -> dict:
+    """A mapping with free keys (names of families, variables, models)."""
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        # ValueError like every other error of the file (callers catch it).
+        raise ValueError(f"{where}: expected a mapping, got {type(data).__name__}")  # noqa: TRY004
+    return data
+
+
 def from_dict(data: dict) -> ClusterConfig:
-    decay = data.get("range_decay") or {}
-    distance = data.get("distance") or {}
-    tubing = data.get("tubing") or {}
-    hourly = data.get("hourly") or {}
-    windows = data.get("windows") or {}
+    data = _check_keys(data, "")
+    decay = _check_keys(data.get("range_decay"), "range_decay")
+    distance = _check_keys(data.get("distance"), "distance")
+    tubing = _check_keys(data.get("tubing"), "tubing")
+    hourly = _check_keys(data.get("hourly"), "hourly")
+    windows = _check_keys(data.get("windows"), "windows")
     kwargs: dict = {
-        "deterministic_boost": float(data.get("deterministic_boost", 3.0)),
         "decay_start": float(decay.get("start", 0.75)),
         "decay_floor": float(decay.get("floor", 0.5)),
         "step_hours": int(data.get("step_hours", 3)),
@@ -242,21 +412,31 @@ def from_dict(data: dict) -> ClusterConfig:
         "central_std": _opt_float(tubing.get("central_std")),
         "central_radius": _opt_float(tubing.get("central_radius", 2.0)),
         "min_probability": float(tubing.get("min_probability", 0.05)),
-    }
+    } | _averaging_kwargs(data.get("averaging"))
     if data.get("families"):
         kwargs["families"] = {
             name: (float(v.get("weight", 1.0)), tuple(v["models"]))
-            for name, v in data["families"].items()
+            for name, v in (
+                (n, _check_keys(e, "families.*", f"families.{n}"))
+                for n, e in _check_keys_any(data["families"], "families").items()
+            )
         }
-    if distance.get("variables"):
+    variables = _check_keys_any(distance.get("variables"), "distance.variables")
+    if variables:
         kwargs["variables"] = {
             name: DistanceVariable(float(v.get("weight", 1.0)), float(v["scale"]))
-            for name, v in distance["variables"].items()
+            for name, v in (
+                (n, _check_keys(e, "distance.variables.*", f"distance.variables.{n}"))
+                for n, e in variables.items()
+            )
         }
     if "duplicates" in data:
         kwargs["duplicates"] = {
             model: (int(v["member"]), str(v["when"]))
-            for model, v in (data["duplicates"] or {}).items()
+            for model, v in (
+                (m, _check_keys(e, "duplicates.*", f"duplicates.{m}"))
+                for m, e in _check_keys_any(data["duplicates"], "duplicates").items()
+            )
         }
     return ClusterConfig(**kwargs)
 

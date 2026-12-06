@@ -481,17 +481,31 @@ def _round(values: np.ndarray, ndigits: int = 1) -> list:
     return [None if np.isnan(v) else round(float(v), ndigits) for v in values]
 
 
-def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[Member]) -> dict:
-    """Weighted mean series of one cluster (deterministic members boosted)."""
-    w = np.array(
-        [
-            members[i].weight * (config.deterministic_boost if members[i].deterministic else 1.0)
-            for i in idx
-        ]
+def mean_weights(
+    members: list[Member], config: ClusterConfig, field_name: str | None = None
+) -> np.ndarray:
+    """Weights of ``members`` in a cluster mean of ``field_name``.
+
+    Tubing weight (family weight x range factor / members of the family)
+    times ``config.mean_factor``: family weight in the means, deterministic
+    boost, per-parameter family multiplier (``averaging`` in weights.yml).
+    Membership and probabilities never use these factors.
+    """
+    return np.array(
+        [m.weight * config.mean_factor(m.model, m.deterministic, field_name) for m in members]
     )
+
+
+def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[Member]) -> dict:
+    """Weighted mean series of one cluster (``averaging`` factors of weights.yml)."""
+    sub = [members[i] for i in idx]
     f = {k: v[idx] for k, v in a.fields.items()}
-    in_cluster = sorted({members[i].model for i in idx})
+    in_cluster = sorted({m.model for m in sub})
     series = {}
+
+    def mean(source: str, values: np.ndarray | None = None) -> np.ndarray:
+        values = f[source] if values is None else values
+        return _weighted_nanmean(values, mean_weights(sub, config, source))
 
     def put(name: str, values: np.ndarray, source: str) -> None:
         provided = sorted(set(in_cluster) & a.providers.get(source, set()))
@@ -501,27 +515,27 @@ def summarise(idx: np.ndarray, a: Aligned, config: ClusterConfig, members: list[
             entry["models"] = provided
         series[name] = entry
 
-    put("temperature", _weighted_nanmean(f["t2m"], w), "t2m")
-    put("precipitation", _weighted_nanmean(f["precip3h"], w), "precip3h")
+    put("temperature", mean("t2m"), "t2m")
+    put("precipitation", mean("precip3h"), "precip3h")
     speed = derived.wind_speed(f["u10"], f["v10"])
-    put("wind_speed", _weighted_nanmean(speed, w), "u10")
-    u, v = _weighted_nanmean(f["u10"], w), _weighted_nanmean(f["v10"], w)
+    put("wind_speed", mean("u10", speed), "u10")
+    u, v = mean("u10"), mean("v10")
     put("wind_direction", derived.wind_direction(u, v), "u10")
-    put("wind_gust", _weighted_nanmean(f["gust"], w), "gust")
-    put("cloud_l", _weighted_nanmean(f["lcc"], w), "lcc")
-    put("cloud_total", _weighted_nanmean(f["tcc"], w), "tcc")
+    put("wind_gust", mean("gust"), "gust")
+    put("cloud_l", mean("lcc"), "lcc")
+    put("cloud_total", mean("tcc"), "tcc")
     by_model: dict[str, int] = {}
     for i in idx:
         by_model[members[i].model] = by_model.get(members[i].model, 0) + 1
     out = {
         "size": len(idx),
         "by_model": by_model,
-        "members": _member_ids([members[i] for i in idx]),
-        "sourcing": _sourcing([members[i] for i in idx], f["t2m"]),
+        "members": _member_ids(sub),
+        "sourcing": _sourcing(sub, f["t2m"]),
         "series": series,
     }
     if a.hourly is not None:
-        out["hourly"] = summarise_hourly(idx, a.hourly, w, config, [members[i] for i in idx])
+        out["hourly"] = summarise_hourly(idx, a.hourly, config, sub)
     return out
 
 
@@ -549,7 +563,7 @@ def _sourcing(members: list[Member], values: np.ndarray, keep=None) -> dict[str,
 
 
 def summarise_hourly(
-    idx: np.ndarray, h: Hourly, w: np.ndarray, config: ClusterConfig, members: list[Member]
+    idx: np.ndarray, h: Hourly, config: ClusterConfig, members: list[Member]
 ) -> dict:
     """Hourly weighted means of one cluster; smoothed values weigh ``interpolated_weight``.
 
@@ -561,6 +575,7 @@ def summarise_hourly(
 
     def weights(name: str) -> np.ndarray:
         factor = np.where(nat[name], 1.0, config.interpolated_weight)
+        w = mean_weights(members, config, name)
         return w[:, None] * np.where(np.isnan(f[name]), 0.0, factor)
 
     def mean(values: np.ndarray, ww: np.ndarray) -> np.ndarray:
@@ -591,8 +606,7 @@ def summarise_hourly(
     put("temperature", f["t2m"], "t2m")
     put("precipitation", f["precip"], "precip")
     put("wind_speed", derived.wind_speed(f["u10"], f["v10"]), "u10")
-    ww = weights("u10")
-    u, v = mean(f["u10"], ww), mean(f["v10"], ww)
+    u, v = mean(f["u10"], weights("u10")), mean(f["v10"], weights("v10"))
     series["wind_direction"] = {
         "units": DISPLAY_UNITS["wind_direction"],
         "values": _round(derived.wind_direction(u, v)),

@@ -213,9 +213,10 @@ sec (Annecy le 4/12), seuls t2m, vent et lcc décident.
 - **Doublon IFS** : le membre 0 d'IFS-ENS est le contrôle IFS, c'est-à-dire
   la même prévision qu'IFS déterministe (à 0,25° au lieu de 0,1°). Il est
   retiré quand IFS est utilisé (`duplicates`).
-- `deterministic_boost` (3,0) multiplie le poids des déterministes **dans les
-  moyennes de cluster seulement** (séries 3 h et horaires) ; l'appartenance
-  et les probabilités n'en dépendent pas.
+- `averaging.deterministic_boost` (3,0) multiplie le poids des déterministes
+  **dans les moyennes de cluster seulement** (séries 3 h et horaires) ;
+  l'appartenance et les probabilités n'en dépendent pas. Les autres poids de
+  moyennage sont décrits plus bas (« Poids de moyennage »).
 
 Poids effectifs dans le tubing, six modèles présents, sans décroissance
 (testé : `test_family_weights_effective_values`) :
@@ -244,6 +245,76 @@ des parts du poids présent).
 Dans une moyenne de cluster, avec le boost de 3, AROME compte comme trois
 membres d'AROME-PE. **Valeur proposée, à ajuster** : à 3, un déterministe
 seul dans un cluster de 10 membres de son ensemble y pèse 23 %.
+
+### Poids de moyennage (`averaging`)
+
+Une fois les clusters formés, chaque cluster est résumé par des séries
+moyennes pondérées (température, pluie, vent, rafales, nébulosités). La
+section `averaging` de `config/weights.yml` règle ces moyennes et **elles
+seules** : elle ne change ni l'appartenance des membres, ni les
+probabilités, ni le choix du scénario le plus probable. Elle est commune
+aux moteurs de clusters (le moteur actuel et le futur moteur synoptique
+lisent le même fichier et la même fonction `ClusterConfig.mean_factor`).
+
+Trois familles de poids restent distinctes dans le fichier :
+
+| Poids | Section | Sert à |
+|-------|---------|--------|
+| Poids des variables de distance (pluie 3, lcc 2, t2m 1, vent 0,5) | `distance.variables` | former les clusters |
+| Poids de famille du tubing (membre = 1/N de sa famille) | `families` | former les clusters, probabilités, et base des moyennes |
+| Poids de moyennage | `averaging` | moyennes de cluster seulement |
+
+Dans une moyenne, un membre pèse :
+
+```
+poids de tubing (poids_famille × facteur_portée / membres de la famille)
+  × averaging.families.<famille>.weight            (1 par défaut)
+  × deterministic_boost                             (déterministes seulement, 3 par défaut)
+  × averaging.variables.<paramètre>.<famille>       (1 par défaut)
+```
+
+Schéma :
+
+```yaml
+averaging:
+  # Poids d'un déterministe par rapport à un membre de l'ensemble de sa famille.
+  deterministic_boost: 3.0
+  # Poids relatif des familles dans les moyennes, et boost propre (facultatifs).
+  families:
+    icon: {weight: 0.5, deterministic_boost: 2.0}
+  # Par paramètre, un multiplicateur par famille (facultatif).
+  variables:
+    lcc: {icon: 2.0, arome: 0.5}
+```
+
+- Paramètres : `t2m`, `precip` (cumuls 3 h et horaires), `wind` (vitesse
+  et direction : u10 et v10 ensemble, pour que la direction reste
+  cohérente avec la vitesse), `gust`, `lcc`, `tcc`.
+- Les familles citées doivent être déclarées dans `families`.
+- Toute valeur doit être > 0. Pour retirer un modèle d'un paramètre, ce
+  n'est pas le bon outil (une famille seule dans son cluster garderait
+  sa valeur) ; ce serait une nouvelle décision.
+- Les facteurs multiplient : `families.icon.weight: 0.5` et
+  `variables.lcc.icon: 2` donnent 1 pour lcc et 0,5 pour le reste.
+- Un facteur ne joue que sur le **mélange** des familles à l'intérieur d'un
+  cluster. Un cluster formé de la seule famille ICON (cas du stratus vu au
+  banc du 2026-12-06) garde la nébulosité d'ICON quel que soit le facteur.
+- Valeurs par défaut (1, boost 3) : résultats identiques à l'état
+  antérieur, même empreinte de configuration.
+
+Exemple : cluster de 10 AROME-PE (1/26 chacun) et 5 ICON-D2-EPS (1/21
+chacun), `lcc: {icon: 2.0}`. Part d'ICON dans la moyenne de lcc :
+(5/21 × 2) / (10/26 + 5/21 × 2) ≈ 55 %, contre 38 % sans facteur ; les
+autres séries restent à 38 %.
+
+**Validation stricte** : tout `weights.yml` est vérifié au chargement ;
+une clé inconnue (faute de frappe comme `central_raduis`), une famille
+non déclarée, un paramètre inconnu ou une valeur ≤ 0 lèvent une erreur
+qui nomme la clé fautive. L'ancienne clé `deterministic_boost` à la racine
+est refusée avec un message qui renvoie vers `averaging.deterministic_boost`.
+L'API charge le fichier au démarrage : un fichier invalide l'empêche de
+démarrer. Vérifier avant de redémarrer (depuis `src`) :
+`python -c "from clusters import config; print(config.load().fingerprint)"`.
 
 ### Tubing d'Atger
 
@@ -454,6 +525,11 @@ altitude cible arrondie à 10 m, identifiant du run de chaque modèle,
 empreinte de la configuration (`ClusterConfig.fingerprint`, calculée sur
 les paramètres, pas sur les commentaires du fichier) et fenêtre.
 
+Les poids de moyennage n'entrent dans l'empreinte que s'ils changent un
+résultat : un facteur de 1, ou un boost de famille égal au boost global,
+est ignoré. Ajouter `lcc: {icon: 1.0}` ne vide donc pas le cache ; passer
+à `lcc: {icon: 2.0}` ou changer `deterministic_boost` le vide.
+
 ## Mesures
 
 Banc : `python -m clusters.bench` (depuis `src`, avec `DATA_DIR`). Il lit
@@ -548,6 +624,8 @@ une nouvelle décision.
    suivant à faire. Poids des valeurs lissées dans les séries horaires
    (`interpolated_weight`).
 4. Échelles et poids des variables de distance ; transformation de la pluie.
-5. Poids des déterministes et `deterministic_boost`.
+5. Poids des déterministes (`averaging.deterministic_boost`), poids des
+   familles et multiplicateurs par paramètre dans les moyennes
+   (section `averaging`, neutre par défaut, 2026-12-06).
 6. Correction des biais de modèle si les clusters séparent les modèles.
 7. Cache Redis maintenant ou plus tard.

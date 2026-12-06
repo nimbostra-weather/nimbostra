@@ -35,8 +35,10 @@ Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
 - Poids : un poids par famille (déterministe + son ensemble,
   config/weights.yml) ; dans le tubing, poids par membre = poids_famille /
   membres de la famille (AROME 1/26, ARPEGE 1/36, IFS 1/51), avec
-  décroissance en fin de portée. Le poids renforcé des déterministes ne
-  joue que dans les moyennes de cluster (`deterministic_boost`).
+  décroissance en fin de portée. Moyennes de cluster seulement (jamais le
+  tubing ni les probabilités) : section `averaging` (deterministic_boost,
+  poids par famille, multiplicateur par paramètre et par famille), commune
+  à tous les moteurs de clusters, neutre par défaut.
 
 ## Conventions
 Code et commentaires en anglais, documentation en français.
