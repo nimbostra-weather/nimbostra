@@ -5,6 +5,12 @@ From ``src``, with ``DATA_DIR`` in the environment or ``.env``::
     python -m clusters.bench --models ifs-ens,pearp
     python -m clusters.bench --models arome,arpege,ifs,arome-pe,pearp,ifs-ens \\
         --points 30 --repeat 3 --window 0:48 --window 48:96
+    python -m clusters.bench --models arome,arome-pe,icon-d2,icon-d2-eps,... \\
+        --preset diag --repeat 0 --window 0:36 --bias
+
+``--point name=lat,lon`` (repeatable) or ``--preset diag`` (plains, valleys
+and summits inside the ICON-D2 domain, ``PRESETS``) replace Annecy and the
+random points; ``--points`` then adds random points after them.
 
 For each point (Annecy, then random points over France), it reads every model
 as the API route does, all models in one concurrent pass (first read = cold,
@@ -23,6 +29,7 @@ import random
 import statistics
 import time
 from collections import Counter
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -36,6 +43,53 @@ from point.reader import RunStore
 
 ANNECY = (45.899, 6.129)
 FRANCE = (42.5, 50.8, -4.5, 7.8)  # lat_min, lat_max, lon_min, lon_max
+
+
+@dataclass(frozen=True)
+class Point:
+    name: str
+    kind: str  # plain, valley, mountain, random
+    lat: float
+    lon: float
+
+
+# Named points to tell a model bias from a real disagreement: plains, valleys
+# (night inversions) and summits, all inside the ICON-D2 domain (more than
+# 20 km from its edge). The Semnoz is the summit above Annecy.
+PRESETS: dict[str, list[Point]] = {
+    "diag": [
+        Point("paris", "plain", 48.822, 2.338),
+        Point("lille", "plain", 50.570, 3.098),
+        Point("reims", "plain", 49.209, 4.155),
+        Point("orleans", "plain", 47.988, 1.778),
+        Point("strasbourg", "plain", 48.549, 7.628),
+        Point("toulouse", "plain", 43.621, 1.379),
+        Point("annecy", "valley", 45.899, 6.129),
+        Point("chambery", "valley", 45.641, 5.877),
+        Point("grenoble", "valley", 45.188, 5.725),
+        Point("clermont", "valley", 45.787, 3.149),
+        Point("lyon", "valley", 45.727, 4.944),
+        Point("chamonix", "valley", 45.924, 6.870),
+        Point("semnoz", "mountain", 45.797, 6.106),
+        Point("puy-de-dome", "mountain", 45.772, 2.964),
+        Point("grand-ballon", "mountain", 47.901, 7.098),
+        Point("aigoual", "mountain", 44.121, 3.581),
+    ],
+}
+
+# Hours UTC (3-hourly grid) of the night and afternoon means of --bias:
+# 01-07 h and 13-16 h in France in winter.
+NIGHT_UTC = (0, 3, 6)
+DAY_UTC = (12, 15)
+
+
+def _point(text: str) -> Point:
+    """``name=lat,lon`` or ``lat,lon``; ``name=lat,lon,kind`` sets the kind."""
+    name, _, coords = text.rpartition("=")
+    parts = coords.split(",")
+    lat, lon = float(parts[0]), float(parts[1])
+    kind = parts[2] if len(parts) > 2 else "named"
+    return Point(name or f"{lat:.3f},{lon:.3f}", kind, lat, lon)
 
 
 def _pct(values: list[float], q: float) -> float:
@@ -60,7 +114,20 @@ def _window(text: str) -> tuple[int, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--models", default="ifs-ens,pearp", help="comma-separated")
-    parser.add_argument("--points", type=int, default=20, help="random points after Annecy")
+    parser.add_argument(
+        "--points",
+        type=int,
+        default=None,
+        help="random points after the named ones (default: 20 after Annecy, 0 after "
+        "--point/--preset)",
+    )
+    parser.add_argument(
+        "--point",
+        type=_point,
+        action="append",
+        help="named point name=lat,lon[,kind] (repeatable; replaces Annecy)",
+    )
+    parser.add_argument("--preset", choices=sorted(PRESETS), help="named points, see PRESETS")
     parser.add_argument("--repeat", type=int, default=3, help="warm reads per point")
     parser.add_argument(
         "--window",
@@ -89,7 +156,10 @@ def main(argv: list[str] | None = None) -> int:
         "with the other options; unnamed variables keep weights.yml)",
     )
     parser.add_argument(
-        "--bias", action="store_true", help="print the mean of each model per window and point"
+        "--bias",
+        action="store_true",
+        help="print the mean of each model and each family's offset from the other "
+        "families, per window and point, then their medians by kind of point",
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--verbose", action="store_true", help="print every point's clusters")
@@ -109,9 +179,13 @@ def main(argv: list[str] | None = None) -> int:
     windows = args.window or [(0, 48)]
 
     rng = random.Random(args.seed)
-    points = [ANNECY] + [
-        (rng.uniform(*FRANCE[:2]), rng.uniform(*FRANCE[2:])) for _ in range(args.points)
+    named = (PRESETS[args.preset] if args.preset else []) + (args.point or [])
+    n_random = args.points if args.points is not None else (0 if named else 20)
+    points = (named or [Point("annecy", "valley", *ANNECY)]) + [
+        Point(f"random{i + 1}", "random", rng.uniform(*FRANCE[:2]), rng.uniform(*FRANCE[2:]))
+        for i in range(n_random)
     ]
+    shown = {p.name for p in named} or {"annecy"}
     alone: dict[str, list[float]] = {m: [] for m in models}
     read_total_cold: list[float] = []
     read_total_warm: list[float] = []
@@ -119,7 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     steps: dict[str, list[float]] = {"align_ms": [], "cluster_ms": [], "summary_ms": []}
     quality = {_label(cfg): Quality() for cfg in configs}
     bias = Bias()
-    for k, (lat, lon) in enumerate(points):
+    families = FamilyBias()
+    for k, point in enumerate(points):
+        lat, lon = point.lat, point.lon
+        show = point.name in shown or args.verbose
         t0 = time.perf_counter()
         reads, errors = read_models(stores, lat, lon)
         read_total_cold.append((time.perf_counter() - t0) * 1000)
@@ -129,9 +206,9 @@ def main(argv: list[str] | None = None) -> int:
             read_total_warm.append((time.perf_counter() - t0) * 1000)
             for r in reads:
                 alone[r.model].append(read_model(stores[r.model], lat, lon).read_ms)
-        if errors and k == 0:
+        if errors and show:
             for m, e in errors.items():
-                print(f"[{m}] {e}")
+                print(f"[{point.name}] [{m}] {e}")
         if not reads:
             continue
         latest = max(r.run for r in reads)
@@ -149,20 +226,23 @@ def main(argv: list[str] | None = None) -> int:
                         end=latest + timedelta(hours=b),
                     )
                 except ValueError as exc:
-                    if k == 0:
-                        print(f"window {a}:{b}: {exc}")
+                    if show:
+                        print(f"[{point.name}] window {a}:{b}: {exc}")
                     continue
                 totals.append((time.perf_counter() - t0) * 1000)
                 for name, values in steps.items():
                     values.append(res.timing[name])
-                quality[_label(cfg)].add(res.body)
+                quality[_label(cfg)].add(res.body, cfg)
                 if cfg is configs[0]:
                     rows = model_means(res, reads)
                     bias.add(rows)
-                    if args.bias and (k == 0 or args.verbose):
-                        _print_bias(rows, lat, lon, a, b, res.target)
-                if k == 0 or args.verbose:
-                    _print_point(res.body, lat, lon, a, b)
+                    fam = family_offsets(res, reads, cfg)
+                    families.add(point, (a, b), fam)
+                    if args.bias and show:
+                        _print_bias(rows, point, a, b, res.target)
+                        _print_family_offsets(fam)
+                if show:
+                    _print_point(res.body, point, a, b, cfg)
 
     print("\n=== timings (read = Zarr read and interpolation of every member) ===")
     for m in models:
@@ -174,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
     print(_stats("align+cluster+summary", totals))
     print("\n=== model offsets (first pair of models, per point and window) ===")
     print(bias)
+    if args.bias:
+        print("\n=== family offsets from the other families (medians by kind of point) ===")
+        print(families)
     print("\n=== clusters (per point and window) ===")
     for label, q in quality.items():
         print(f"{label:<26} {q}")
@@ -218,19 +301,169 @@ def model_means(res, reads) -> list[dict]:
                 "rain": float(np.nanmean(np.nansum(a.fields["precip3h"][idx], axis=1))),
                 "wind": float(np.nanmean(speed)),
                 "lcc": float(np.nanmean(a.fields["lcc"][idx])),
+                "tcc": _nanmean(a.fields["tcc"][idx]),
             }
         )
     return rows
 
 
-def _print_bias(rows, lat, lon, a, b, target) -> None:
-    print(f"\nbias {lat:.3f},{lon:.3f} window {a}:{b} h, target elevation {target}")
+def _nanmean(values: np.ndarray) -> float:
+    """Mean ignoring NaN; NaN (no warning) when every value is NaN."""
+    values = np.asarray(values, dtype=float)
+    ok = ~np.isnan(values)
+    return float(values[ok].mean()) if ok.any() else float("nan")
+
+
+def _print_bias(rows, point: Point, a, b, target) -> None:
+    print(
+        f"\nbias {point.name} ({point.kind}) {point.lat:.3f},{point.lon:.3f} window {a}:{b} h, "
+        f"target elevation {target}"
+    )
     for r in rows:
         print(
-            f"  {r['model']:<9} orog {r['orog'] or 0:6.0f} m  t2m {r['t2m']:5.1f} "
+            f"  {r['model']:<11} orog {r['orog'] or 0:6.0f} m  t2m {r['t2m']:5.1f} "
             f"(raw {r['t2m_raw']:5.1f}, spread {r['t2m_spread']:.2f})  "
-            f"rain {r['rain']:5.1f} mm  wind {r['wind']:4.1f} m/s  lcc {r['lcc']:4.0f} %"
+            f"rain {r['rain']:5.1f} mm  wind {r['wind']:4.1f} m/s  lcc {r['lcc']:4.0f} %  "
+            f"tcc {_fmt('{:4.0f}', r['tcc'])} %"
         )
+
+
+def _fmt(fmt: str, value: float) -> str:
+    """``fmt`` applied to ``value``, or a dash as wide as a typical value for NaN."""
+    if value is None or np.isnan(value):
+        return "-".rjust(len(fmt.format(0.0)))
+    return fmt.format(value)
+
+
+# Variables of the family offsets: (key, label, format).
+OFFSET_VARS = (
+    ("t2m", "t2m", "{:+5.1f}"),
+    ("t2m_raw", "raw", "{:+5.1f}"),
+    ("t2m_night", "night", "{:+5.1f}"),
+    ("t2m_day", "day", "{:+5.1f}"),
+    ("orog", "orog", "{:+5.0f}"),
+    ("rain", "rain", "{:+5.1f}"),
+    ("wind", "wind", "{:+5.1f}"),
+    ("lcc", "lcc", "{:+4.0f}"),
+    ("tcc", "tcc", "{:+4.0f}"),
+)
+
+
+def family_offsets(res, reads, config) -> dict[str, dict]:
+    """Per family: means over the window and its members, and offsets from the
+    other families (each family one vote: the mean of their family means).
+
+    t2m is the altitude-corrected value the distance uses, ``t2m_raw`` the model's
+    own value (the correction removed), ``t2m_night``/``t2m_day`` the corrected
+    value at ``NIGHT_UTC``/``DAY_UTC`` only, ``orog`` the mean model orography.
+    ``z`` is the t2m offset in units of the other families' mean member spread:
+    a family above about 1 forms its own cluster even with no scenario of its own.
+    """
+    a = res.aligned
+    orog = {r.model: r.orog for r in reads}
+    fam = np.array([config.family(m.model) for m in a.members])
+    hours = np.array([t.hour for t in a.times])
+    night, day = np.isin(hours, NIGHT_UTC), np.isin(hours, DAY_UTC)
+    t = a.fields["t2m"]
+    member_orog = np.array(
+        [np.nan if orog.get(m.model) is None else orog[m.model] for m in a.members]
+    )
+    raw = t
+    if res.target is not None:
+        raw = t + LAPSE * (res.target - member_orog)[:, None]
+    speed = np.hypot(a.fields["u10"], a.fields["v10"])
+    rain = np.nansum(a.fields["precip3h"], axis=1)
+    means: dict[str, dict] = {}
+    for f in dict.fromkeys(fam.tolist()):
+        sel = fam == f
+        means[f] = {
+            "models": sorted({m.model for m, s in zip(a.members, sel, strict=True) if s}),
+            "members": int(sel.sum()),
+            "t2m": _nanmean(t[sel]),
+            "t2m_raw": _nanmean(raw[sel]),
+            "t2m_night": _nanmean(t[sel][:, night]) if night.any() else float("nan"),
+            "t2m_day": _nanmean(t[sel][:, day]) if day.any() else float("nan"),
+            "orog": _nanmean(member_orog[sel]),
+            "rain": float(np.mean(rain[sel])),
+            "wind": _nanmean(speed[sel]),
+            "lcc": _nanmean(a.fields["lcc"][sel]),
+            "tcc": _nanmean(a.fields["tcc"][sel]),
+            "spread": float(np.nanmean(np.nanstd(t[sel], axis=0))) if sel.sum() > 1 else 0.0,
+        }
+    out = {}
+    for f, row in means.items():
+        others = [r for g, r in means.items() if g != f]
+        offsets = {}
+        for key, _, _ in OFFSET_VARS:
+            ref = _nanmean(np.array([r[key] for r in others])) if others else float("nan")
+            offsets[key] = row[key] - ref
+        spread = _nanmean(np.array([r["spread"] for r in others])) if others else float("nan")
+        offsets["z"] = offsets["t2m"] / max(spread, 0.1)
+        out[f] = {**row, "offset": offsets}
+    return out
+
+
+def _print_family_offsets(fam: dict[str, dict]) -> None:
+    print(
+        "  family offsets from the other families (t2m degC, orog m, rain mm, wind m/s, clouds %):"
+    )
+    for f, row in fam.items():
+        o = row["offset"]
+        cells = "  ".join(f"{label} " + _fmt(fmt, o[key]) for key, label, fmt in OFFSET_VARS)
+        print(
+            f"    {f:<7} n={row['members']:<3} {cells}  z {o['z']:+5.1f}  "
+            f"(spread {row['spread']:.2f})"
+        )
+
+
+class FamilyBias:
+    """Family offsets gathered over the points: medians by kind of point.
+
+    A model bias shows as an offset of the same sign at most points and hours
+    (and in ``raw``, the model's own t2m, if the altitude correction is not the
+    cause); a real disagreement on a situation (night inversion in valleys)
+    shows in one kind of point or at night only.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[tuple[Point, tuple[int, int], str, dict]] = []
+
+    def add(self, point: Point, window: tuple[int, int], fam: dict[str, dict]) -> None:
+        if len(fam) < 2:
+            return
+        for f, row in fam.items():
+            self.rows.append((point, window, f, row["offset"]))
+
+    def __str__(self) -> str:
+        if not self.rows:
+            return "- (needs at least two families at a point)"
+        kinds = list(dict.fromkeys(p.kind for p, *_ in self.rows))
+        families = list(dict.fromkeys(f for _, _, f, _ in self.rows))
+        lines = [
+            (
+                "median offset [cases with the same sign as the median / cases]; "
+                "z = t2m offset / spread of the others"
+            )
+        ]
+        for kind in [*kinds, "all"] if len(kinds) > 1 else kinds:
+            lines.append(f"{kind}:")
+            for f in families:
+                sel = [
+                    o for p, _, g, o in self.rows if g == f and (kind == "all" or p.kind == kind)
+                ]
+                if not sel:
+                    continue
+                cells = []
+                for key, label, fmt in (*OFFSET_VARS, ("z", "z", "{:+5.1f}")):
+                    values = [o[key] for o in sel if not np.isnan(o[key])]
+                    if not values:
+                        cells.append(f"{label}     -")
+                        continue
+                    med = statistics.median(values)
+                    same = sum(1 for v in values if np.sign(v) == np.sign(med))
+                    cells.append(f"{label} {fmt.format(med)} [{same}/{len(values)}]")
+                lines.append(f"  {f:<7} " + "  ".join(cells))
+        return "\n".join(lines)
 
 
 class Bias:
@@ -277,8 +510,10 @@ class Quality:
         self.seen = 0
         self.mixed: list[float] = []
         self.wet = Counter()
+        self.alone = Counter()  # family -> clusters made of that family only
+        self.alone_p: dict[str, list[float]] = {}
 
-    def add(self, body: dict) -> None:
+    def add(self, body: dict, config=None) -> None:
         self.counts.append(len(body["clusters"]))
         self.central.append(body["clusters"][0]["probability"])
         families = {m["model"]: m.get("family", m["model"]) for m in body["models"]}
@@ -286,8 +521,13 @@ class Quality:
         for c in body["clusters"]:
             self.seen += 1
             self.single += len(c["by_model"]) == 1 and len(body["models"]) > 1
-            if len({families[m] for m in c["by_model"]}) > 1:
+            fams = {families[m] for m in c["by_model"]}
+            if len(fams) > 1:
                 mixed += c["probability"]
+            elif len(set(families.values())) > 1:
+                (f,) = fams
+                self.alone[f] += 1
+                self.alone_p.setdefault(f, []).append(c["probability"])
         self.mixed.append(mixed)
         kind = "dry" if "precip3h" in body["distance"]["dropped"] else "wet"
         self.wet[kind] += 1
@@ -310,12 +550,22 @@ class Quality:
                 if self.wet[k]
             )
             + f"single-model clusters {self.single}/{self.seen}"
+            + (
+                "; single-family clusters: "
+                + ", ".join(
+                    f"{f} {n} (p median {statistics.median(self.alone_p[f]):.2f})"
+                    for f, n in self.alone.most_common()
+                )
+                if self.alone
+                else ""
+            )
         )
 
 
-def _print_point(body: dict, lat: float, lon: float, a: int, b: int) -> None:
+def _print_point(body: dict, point: Point, a: int, b: int, cfg) -> None:
     print(
-        f"\n{lat:.3f},{lon:.3f} window {a}:{b} h  {body['members']} members, "
+        f"\n{point.name} ({point.kind}) {point.lat:.3f},{point.lon:.3f} window {a}:{b} h "
+        f"[{_label(cfg)}]  {body['members']} members, "
         f"elevation {body['elevation']}, distance {body['distance']}"
     )
     for m in body["models"]:
