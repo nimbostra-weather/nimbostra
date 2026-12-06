@@ -59,7 +59,7 @@ routes : les scénarios multi-modèles sont servis par `/v1/clusters/point`.
 }
 ```
 
-### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7]`
+### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7][&engine=synoptic]`
 
 Clusters multi-modèles au point (tubing d'Atger pondéré, méthode et
 paramètres dans `docs/clusters.md`), calculés à la demande sur le dernier
@@ -75,6 +75,14 @@ calcul par point mesurés sur le serveur (banc du 2026-12-04).
   par défaut). Un modèle non servi renvoie `404`.
 - `until_day` (0 à 7) : dernier jour local calculé, 7 par défaut
   (`windows.until_day`). `until_day=1` : la première fenêtre seule.
+- `engine` : `surface` (défaut, décrit ci-dessous) ou `synoptic` : pluie
+  seule à J-J+1, pluie et pression mer sur une boîte de J+2 à J+4,
+  pression mer de J+5 à J+7 (section `synoptic` de `config/clusters.yml`,
+  `docs/clusters.md`). La réponse porte alors `engine: "synoptic"`, une
+  série `pressure_msl` (hPa) et, par série, `spread` (p10, p50, p90) ;
+  `cloud_l` et `cloud_total` ajoutent `prob_above_50` et `bimodal`. Fenêtre
+  sèche : un seul cluster (`distance.single`). Valeur inconnue : `422` ;
+  section `synoptic` absente du fichier : `400`.
 
 Paramètres du calcul (fichiers `config/clusters.yml` et `config/means.yml`, empreinte dans
 `config`) : **un tubing par fenêtre**, J-J+1 puis un par jour local jusqu'à

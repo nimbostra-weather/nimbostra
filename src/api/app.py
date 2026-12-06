@@ -6,7 +6,8 @@ Routes:
 - ``GET /v1/forecast/point``: altitude-corrected forecast with derived quantities
   (one model, AROME by default);
 - ``GET /v1/clusters/point``: multi-model clusters at a point (weighted Atger
-  tubing over every served model, docs/clusters.md), computed on demand.
+  tubing over every served model, docs/clusters.md), computed on demand;
+  ``engine=synoptic`` for the synoptic engine (rain, then sea-level pressure).
 
 Ensembles (``ifs-ens``, ``arome-pe``, ``pearp``, ``icon-d2-eps`` with members
 1 to 20, no control): both point routes return every member
@@ -50,7 +51,7 @@ from fastapi.responses import JSONResponse
 
 from clusters import config as cluster_config
 from clusters.config import ClusterConfig
-from clusters.engine import cluster_days, read_models
+from clusters.engine import box_plan, cluster_days, read_models
 from ingest.dem import open_dem
 from ingest.dotenv import load_dotenv
 from ingest.health import (
@@ -150,6 +151,9 @@ class Settings:
     stores: dict[str, RunStore] = field(default_factory=dict)
     # Cluster parameters (config/clusters.yml + means.yml), loaded once at start-up.
     clusters: ClusterConfig | None = None
+    # Synoptic engine (section ``synoptic`` of config/clusters.yml): None at
+    # start-up loads it; absent from the file, ``engine=synoptic`` answers 400.
+    synoptic: ClusterConfig | None = None
     # Request time of the clusters' hourly series; replaced in tests.
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
@@ -266,6 +270,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings.clusters is None:
         # Fails at start-up, not on the first request, if a config file is invalid.
         settings.clusters = cluster_config.load()
+    if settings.synoptic is None:
+        try:
+            settings.synoptic = cluster_config.load(engine="synoptic")
+        except ValueError as exc:
+            if "no synoptic section" not in str(exc):
+                raise  # an invalid section fails at start-up too
     app.state.settings = settings
 
     def open_latest(model: str):
@@ -469,6 +479,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "windows.until_day de config/clusters.yml, 7)",
             ),
         ] = None,
+        engine: Annotated[
+            Literal["surface", "synoptic"],
+            Query(
+                description="surface : t2m, pluie, vent, nébulosité basse (défaut) ; "
+                "synoptic : pluie à J-J+1, pluie et pression mer sur une boîte de "
+                "J+2 à J+4, pression mer de J+5 à J+7 (docs/clusters.md)"
+            ),
+        ] = "surface",
     ) -> Response:
         """Weighted Atger tubing over every model at the point (docs/clusters.md).
 
@@ -479,7 +497,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         covering less than ``min_coverage`` of it in ``excluded_models``.
         """
         timer = Timer()
-        cfg = settings.clusters
+        cfg = settings.synoptic if engine == "synoptic" else settings.clusters
+        if cfg is None:
+            raise HTTPException(400, "moteur synoptique non configuré (section synoptic absente)")
         tz = _timezone(tz)
         if models:
             names = list(dict.fromkeys(m.strip() for m in models.split(",") if m.strip()))
@@ -505,12 +525,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             alt,
             tz,
             until_day,
+            engine,
             cfg.fingerprint,
             f"{_next_hour(now):%Y%m%dT%H}",
         )
         if (hit := _not_modified(request, etag)) is not None:
             return hit
-        reads, errors = read_models({m: stores[m] for m in runs}, lat, lon)
+        # Synoptic: second pass on the box (pressure), from J+2, for long runs only.
+        box = box_plan(lat, lon, cfg, now, tz, until_day) if engine == "synoptic" else None
+        reads, errors = read_models({m: stores[m] for m in runs}, lat, lon, box)
         for name, exc in errors.items():
             reason = (
                 "point outside the model grid"
