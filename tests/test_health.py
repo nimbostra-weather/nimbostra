@@ -144,7 +144,7 @@ def test_deploy_units_point_to_real_modules():
     for unit in units:
         text = unit.read_text()
         modules |= set(re.findall(r"python -m ([\w.]+)", text))
-        assert "uvicorn api.app:app" in text or "python -m" in text
+        assert re.search(r"uvicorn (api|web)\.app:app", text) or "python -m" in text
     assert modules == {
         "ingest.mf_paquets_fetch",
         "ingest.mf_paquets_convert",

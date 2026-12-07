@@ -7,7 +7,8 @@ issu d'un clustering multi-modèles. Open source, non commercial.
 
 ## Stack
 Python 3.12+ (FastAPI, xarray, zarr, eccodes/cfgrib), Postgres, Redis,
-Caddy. Front en JS vanilla (ES6, sans bundler). Serveur Debian 13.
+Caddy. Front en JS vanilla (ES6, sans bundler) ; pages de nimbostra.fr
+rendues par FastAPI + Jinja2 (src/web, gabarits web/templates, docs/web.md). Serveur Debian 13.
 
 ## Décisions
 - Zone : France + ~100 km. Horizon : J+5 à J+7.

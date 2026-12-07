@@ -1,46 +1,46 @@
-"""GeoNames -> static place index for the web front (no server route).
+"""GeoNames + La Poste postal codes -> place index of the web site (docs/lieux.md).
 
-The front searches places in plain JavaScript, from JSON files served by Caddy
-next to the pages: no Python at request time (docs/lieux.md).
+Built once (``python -m ingest.places build``) into
+``$DATA_DIR/places/places.json.gz``; the site (``web.app``) loads it in memory
+for the place search, the nearest place and the ``/prevision/{slug}/{code}``
+pages.
 
-Sources (GeoNames dumps, https://download.geonames.org/export/dump/, licence
-CC BY 4.0, attribution required):
-- ``<CC>.zip``: one ``<CC>.txt`` per country, tab-separated, 19 columns
-  (geonameid, name, asciiname, alternatenames, latitude, longitude, feature
-  class, feature code, country code, cc2, admin1..admin4 codes, population,
-  elevation, dem, timezone, modification date);
-- ``admin1CodesASCII.txt`` / ``admin2Codes.txt``: ``CC.A1`` / ``CC.A1.A2``, name;
-- ``alternatenames/<CC>.zip``: alternate names with their language, used for
-  the French names of foreign places (Genève, Turin, Bâle...).
+Sources:
+- GeoNames dumps (https://download.geonames.org/export/dump/, CC BY 4.0,
+  attribution required): ``<CC>.zip`` (one ``<CC>.txt``, tab-separated, 19
+  columns: geonameid, name, asciiname, alternatenames, latitude, longitude,
+  feature class, feature code, country code, cc2, admin1..admin4 codes,
+  population, elevation, dem, timezone, modification date),
+  ``admin1CodesASCII.txt`` / ``admin2Codes.txt`` (``CC.A1`` / ``CC.A1.A2``,
+  name) and ``alternatenames/<CC>.zip`` (French names of foreign places:
+  Genève, Turin, Bâle...);
+- La Poste, base officielle des codes postaux (data.gouv.fr, Licence Ouverte
+  2.0), CSV with the INSEE code, the commune name and the postal code of every
+  commune. Read with tolerant column names (case, ``;`` or ``,``).
 
 Kept: populated places (class P, without historical, abandoned or destroyed
 ones) and peaks, mountains and passes (PK, MT, PASS), inside the France +
-~100 km box. Foreign towns below ``--foreign-min-population`` are dropped to
-keep the files small; every French place is kept.
+~100 km box. Foreign towns below ``--foreign-min-population`` are dropped;
+every French place is kept.
 
-Output (``--out``, default ``web/public/data/places``, ignored by git):
-- ``index.json``: format version, attribution, normalisation rule, shard and
-  tile lists, counts;
-- ``search/<p>.json``: places whose normalised name (or French alternate name)
-  starts with the two characters ``<p>`` (space written ``_``), best ranked
-  first; one row per (place, name) pair;
-- ``near/<lat>_<lon>.json``: places of the 1° tile whose south-west corner is
-  (lat, lon), for the nearest place to a point (map click, geolocation).
-
-Run: ``python -m ingest.places build`` (downloads into ``--cache``, then writes
-``--out``); ``--offline`` uses the cache only.
+URL of a place: ``/prevision/<slug>/<code>``, slug = normalised name with
+hyphens; code = postal code for a French place (lowest one of its commune,
+the others kept as aliases), else the département for a French place without
+one (Paris, Lyon, Marseille: arrondissements only in La Poste), else the
+lower-case country code (``geneve/ch``). Peaks and passes use the country
+code. A (slug, code) pair already taken by a better ranked place gets
+``-2``, ``-3``... appended to the slug.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import io
 import json
 import logging
-import math
 import os
-import shutil
 import unicodedata
 import zipfile
 from collections import defaultdict
@@ -57,16 +57,17 @@ from ingest.meteofrance_wcs import FRANCE_BBOX, BBox
 logger = logging.getLogger(__name__)
 
 DUMP_URL = "https://download.geonames.org/export/dump"
-FORMAT_VERSION = 1
-PREFIX_LEN = 2
+POSTCODES_URL = (
+    "https://data.laposte.fr/data-fair/api/v1/datasets/laposte-hexasmal/"
+    "metadata-attachments/base-officielle-codes-postaux.csv"
+)
+POSTCODES_FILE = "laposte-codes-postaux.csv"
+OUTPUT_NAME = "places.json.gz"
+FORMAT_VERSION = 2
 ATTRIBUTION = (
     "Lieux : GeoNames (https://www.geonames.org/), licence CC BY 4.0 "
-    "(https://creativecommons.org/licenses/by/4.0/), filtrés et recadrés par Nimbostra."
-)
-NORMALISATION = (
-    "NFKD, diacritics removed, lower case, œ→oe, æ→ae, ß→ss, every character "
-    "outside [a-z0-9] replaced by a space, spaces collapsed and trimmed; shard = "
-    "first 2 characters, space written _"
+    "(https://creativecommons.org/licenses/by/4.0/) ; codes postaux : La Poste, "
+    "Licence Ouverte 2.0. Données filtrées et recadrées par Nimbostra."
 )
 # Countries with land inside FRANCE_BBOX, with their French names.
 COUNTRIES = {
@@ -89,20 +90,35 @@ COUNTRIES = {
 POPULATED_EXCLUDED = {"PPLH", "PPLQ", "PPLW", "PPLCH"}
 RELIEF = {"PK": "peak", "MT": "peak", "PASS": "pass"}
 FOREIGN_MIN_POPULATION = 1000
+COLUMNS = [
+    "id",
+    "slug",
+    "code",
+    "name",
+    "admin",
+    "country",
+    "lat",
+    "lon",
+    "elevation",
+    "population",
+    "kind",
+    "keys",
+    "aliases",
+]
 
 _FOLD = str.maketrans({"œ": "oe", "Œ": "oe", "æ": "ae", "Æ": "ae", "ß": "ss"})
 
 
 def normalise(text: str) -> str:
-    """Search key of a name; docs/lieux.md gives the same rule for the front."""
+    """Search key of a name: no accents, lower case, words split by one space."""
     text = unicodedata.normalize("NFKD", text.translate(_FOLD))
     text = "".join(c for c in text if not unicodedata.combining(c)).lower()
     out = "".join(c if ("a" <= c <= "z" or "0" <= c <= "9") else " " for c in text)
     return " ".join(out.split())
 
 
-def shard_of(key: str) -> str:
-    return key[:PREFIX_LEN].replace(" ", "_")
+def slugify(text: str) -> str:
+    return normalise(text).replace(" ", "-")
 
 
 @dataclass
@@ -116,11 +132,25 @@ class Place:
     elevation: int | None
     population: int
     kind: str  # "town" or a RELIEF value
-    names: list[str] = field(default_factory=list)  # extra names (French alternates)
+    admin2: str = ""  # French département code
+    insee: str = ""  # GeoNames admin4 (French commune code), may be empty
+    names: list[str] = field(default_factory=list)  # extra searchable names
+    slug: str = ""
+    code: str = ""
+    aliases: list[str] = field(default_factory=list)  # other postal codes
+
+    def rank(self) -> tuple:
+        # Towns by population, then reliefs by elevation; id for a stable order.
+        return (self.kind != "town", -self.population, -(self.elevation or 0), self.id)
+
+    def keys(self) -> list[str]:
+        return list(dict.fromkeys(k for k in map(normalise, [self.name, *self.names]) if k))
 
     def row(self) -> list:
         return [
             self.id,
+            self.slug,
+            self.code,
             self.name,
             self.admin,
             self.country,
@@ -129,6 +159,8 @@ class Place:
             self.elevation,
             self.population,
             self.kind,
+            self.keys(),
+            self.aliases,
         ]
 
 
@@ -159,8 +191,7 @@ def read_admin_names(path: Path) -> dict[str, str]:
 def read_french_names(path: Path, ids: set[int]) -> dict[int, list[str]]:
     """French alternate names (preferred first), without historic or colloquial ones."""
     found: dict[int, list[tuple[int, str]]] = defaultdict(list)
-    member = path.stem + ".txt"
-    for r in _rows(_zip_lines(path, member)):
+    for r in _rows(_zip_lines(path, path.stem + ".txt")):
         if len(r) < 4 or r[2] != "fr":
             continue
         geoname_id = _int(r[1])
@@ -212,6 +243,8 @@ def read_country(
                 elevation=elevation,
                 population=population,
                 kind=kind,
+                admin2=r[11] if r[8] == "FR" else "",
+                insee=r[13] if r[8] == "FR" else "",
             )
         )
     return places
@@ -234,73 +267,92 @@ def apply_french_names(places: list[Place], french: dict[int, list[str]]) -> Non
         if p.country != "FR" and names[0] != p.name:
             p.names.append(p.name)
             p.name = names[0]
-        p.names.extend(n for n in names[1:] if n != p.name)
+        p.names.extend(n for n in names[1:] if n != p.name and n not in p.names)
 
 
-def _rank(p: Place) -> tuple:
-    # Towns by population, then reliefs by elevation; id for a stable order.
-    return (p.kind != "town", -p.population, -(p.elevation or 0), p.id)
+@dataclass
+class PostalCodes:
+    """La Poste base: postal codes by INSEE code and by (département, name)."""
+
+    by_insee: dict[str, list[str]] = field(default_factory=dict)
+    by_name: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+
+    def lookup(self, place: Place) -> list[str]:
+        if place.insee and place.insee in self.by_insee:
+            return self.by_insee[place.insee]
+        return self.by_name.get((place.admin2, normalise(place.name)), [])
 
 
-def build_index(places: list[Place]) -> tuple[dict[str, list], dict[str, list]]:
-    search: dict[str, list[tuple[tuple, list]]] = defaultdict(list)
-    near: dict[str, list[tuple[tuple, list]]] = defaultdict(list)
-    for p in places:
-        row = p.row()
-        keys = dict.fromkeys(k for k in (normalise(n) for n in [p.name, *p.names]) if k)
-        for key in keys:
-            search[shard_of(key)].append((_rank(p), [key, *row]))
-        tile = f"{math.floor(p.lat)}_{math.floor(p.lon)}"
-        near[tile].append((_rank(p), row))
-    sort = {k: [r for _, r in sorted(v, key=lambda x: x[0])] for k, v in search.items()}
-    tiles = {k: [r for _, r in sorted(v, key=lambda x: x[0])] for k, v in near.items()}
-    return sort, tiles
+def _department(insee: str) -> str:
+    # 2A/2B (Corse) are kept as is; the overseas 97x have three characters.
+    return insee[:3] if insee.startswith("97") else insee[:2]
 
 
-SEARCH_COLUMNS = [
-    "key",
-    "id",
-    "name",
-    "admin",
-    "country",
-    "lat",
-    "lon",
-    "elevation",
-    "population",
-    "kind",
-]
-NEAR_COLUMNS = SEARCH_COLUMNS[1:]
+def read_postcodes(path: Path) -> PostalCodes:
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    delimiter = ";" if text.split("\n", 1)[0].count(";") else ","
+    reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+    columns = {normalise(c).replace(" ", "_"): c for c in reader.fieldnames or []}
+    try:
+        insee_col = columns["code_commune_insee"]
+        code_col = columns["code_postal"]
+        name_col = columns["nom_de_la_commune"]
+    except KeyError as exc:
+        raise SystemExit(f"{path}: column {exc} not found in {reader.fieldnames}") from exc
+    by_insee: dict[str, set[str]] = defaultdict(set)
+    by_name: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for row in reader:
+        insee = (row[insee_col] or "").strip().zfill(5)
+        code = (row[code_col] or "").strip().zfill(5)
+        if not code.strip("0"):
+            continue
+        by_insee[insee].add(code)
+        by_name[(_department(insee), normalise(row[name_col] or ""))].add(code)
+    return PostalCodes(
+        by_insee={k: sorted(v) for k, v in by_insee.items()},
+        by_name={k: sorted(v) for k, v in by_name.items()},
+    )
 
 
-def write_index(out: Path, places: list[Place], now: datetime | None = None) -> dict:
-    """Writes the whole tree into a temporary directory, then swaps it in."""
-    search, near = build_index(places)
-    tmp = out.with_name(out.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
-    (tmp / "search").mkdir(parents=True)
-    (tmp / "near").mkdir()
-    for name, rows in search.items():
-        _dump(tmp / "search" / f"{name}.json", {"columns": SEARCH_COLUMNS, "rows": rows})
-    for name, rows in near.items():
-        _dump(tmp / "near" / f"{name}.json", {"columns": NEAR_COLUMNS, "rows": rows})
+def assign_urls(places: list[Place], postcodes: PostalCodes | None) -> None:
+    """Sets ``slug``, ``code`` and ``aliases``; best ranked places get the plain slug."""
+    taken: set[tuple[str, str]] = set()
+    for p in sorted(places, key=Place.rank):
+        codes: list[str] = []
+        if p.country == "FR" and p.kind == "town" and postcodes is not None:
+            codes = postcodes.lookup(p)
+        if codes:
+            p.code, p.aliases = codes[0], codes[1:]
+        elif p.country == "FR" and p.kind == "town" and p.admin2:
+            p.code = p.admin2.lower()
+        else:
+            p.code = p.country.lower()
+        base = slugify(p.name) or str(p.id)
+        slug, n = base, 1
+        while (slug, p.code) in taken:
+            n += 1
+            slug = f"{base}-{n}"
+        p.slug = slug
+        taken.add((slug, p.code))
+
+
+def write_index(path: Path, places: list[Place], now: datetime | None = None) -> dict:
+    """Writes ``path`` (gzip JSON) through a temporary file."""
+    ordered = sorted(places, key=Place.rank)
     meta = {
         "version": FORMAT_VERSION,
         "generated": (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "attribution": ATTRIBUTION,
-        "normalisation": NORMALISATION,
-        "prefix_length": PREFIX_LEN,
-        "places": len(places),
-        "by_country": dict(sorted(_count(p.country for p in places).items())),
-        "search": sorted(search),
-        "near": sorted(near),
+        "places": len(ordered),
+        "by_country": dict(sorted(_count(p.country for p in ordered).items())),
+        "with_postcode": sum(1 for p in ordered if p.code.isdigit() and len(p.code) == 5),
     }
-    _dump(tmp / "index.json", meta)
-    old = out.with_name(out.name + ".old")
-    shutil.rmtree(old, ignore_errors=True)
-    if out.exists():
-        out.rename(old)
-    tmp.rename(out)
-    shutil.rmtree(old, ignore_errors=True)
+    body = {**meta, "columns": COLUMNS, "rows": [p.row() for p in ordered]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+        json.dump(body, fh, ensure_ascii=False, separators=(",", ":"))
+    tmp.replace(path)
     return meta
 
 
@@ -311,26 +363,27 @@ def _count(values: Iterable[str]) -> dict[str, int]:
     return counts
 
 
-def _dump(path: Path, obj: object) -> None:
-    path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "utf-8")
-
-
-def source_files(countries: Iterable[str]) -> list[str]:
-    files = ["admin1CodesASCII.txt", "admin2Codes.txt"]
+def source_files(countries: Iterable[str]) -> list[tuple[str, str]]:
+    """(URL, file name in the cache) of every source."""
+    files = [(f"{DUMP_URL}/{n}", n) for n in ("admin1CodesASCII.txt", "admin2Codes.txt")]
     for cc in countries:
-        files += [f"{cc}.zip", f"alternatenames/{cc}.zip"]
+        files += [
+            (f"{DUMP_URL}/{cc}.zip", f"{cc}.zip"),
+            (f"{DUMP_URL}/alternatenames/{cc}.zip", f"alternatenames/{cc}.zip"),
+        ]
+    files.append((POSTCODES_URL, POSTCODES_FILE))
     return files
 
 
-def download(cache: Path, files: Iterable[str], http: httpx.Client) -> None:
-    for name in files:
+def download(cache: Path, files: Iterable[tuple[str, str]], http: httpx.Client) -> None:
+    for url, name in files:
         target = cache / name
         if target.exists():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(target.name + ".part")
-        logger.info("downloading %s", name)
-        with http.stream("GET", f"{DUMP_URL}/{name}") as resp:
+        logger.info("downloading %s", url)
+        with http.stream("GET", url) as resp:
             resp.raise_for_status()
             with part.open("wb") as fh:
                 for chunk in resp.iter_bytes(1 << 20):
@@ -355,21 +408,27 @@ def load_places(
             apply_french_names(found, read_french_names(alt, {p.id for p in found}))
         logger.info("%s: %d places", cc, len(found))
         places += found
+    postcodes_path = cache / POSTCODES_FILE
+    postcodes = read_postcodes(postcodes_path) if postcodes_path.exists() else None
+    if postcodes is None:
+        logger.warning("%s missing: French places get their département code", postcodes_path)
+    assign_urls(places, postcodes)
     return places
 
 
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
+    data_dir = Path(os.environ.get("DATA_DIR", "data"))
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    build = sub.add_parser("build", help="download GeoNames and write the static index")
+    build = sub.add_parser("build", help="download the sources and write the place index")
     build.add_argument(
         "--cache",
         type=Path,
-        default=Path(os.environ.get("DATA_DIR", "data")) / "places" / "geonames",
-        help="GeoNames dumps (default $DATA_DIR/places/geonames)",
+        default=data_dir / "places" / "sources",
+        help="downloaded sources (default $DATA_DIR/places/sources)",
     )
-    build.add_argument("--out", type=Path, default=Path("web/public/data/places"))
+    build.add_argument("--out", type=Path, default=data_dir / "places" / OUTPUT_NAME)
     build.add_argument("--offline", action="store_true", help="use the cache only")
     build.add_argument("--countries", default=",".join(COUNTRIES))
     build.add_argument("--foreign-min-population", type=int, default=FOREIGN_MIN_POPULATION)
@@ -382,10 +441,10 @@ def main(argv: list[str] | None = None) -> None:
     places = load_places(args.cache, countries, foreign_min_population=args.foreign_min_population)
     meta = write_index(args.out, places)
     logger.info(
-        "%d places, %d search shards, %d tiles -> %s",
+        "%d places (%d with a postal code), %.1f MB -> %s",
         meta["places"],
-        len(meta["search"]),
-        len(meta["near"]),
+        meta["with_postcode"],
+        args.out.stat().st_size / 1e6,
         args.out,
     )
 

@@ -1,10 +1,10 @@
 # Nimbostra behind Caddy: blocks to merge into the server's Caddyfile; the
 # other sites served by Caddy are untouched (docs/exploitation.md).
 #
-# - nimbostra.fr: static web front (web/public copied to /var/www/nimbostra)
-#   and the API for the site itself under /v1, relayed to its own uvicorn
-#   (127.0.0.1:8001, nimbostra-api-web.service): public traffic on
-#   api.nimbostra.fr never slows the site down.
+# - nimbostra.fr: web site (FastAPI + Jinja2, src/web) on its own uvicorn
+#   (127.0.0.1:8001, nimbostra-web.service), with its own copy of the API
+#   under /v1: public traffic on api.nimbostra.fr never slows the site down.
+#   /static/* (web/static copied to /var/www/nimbostra/static) served by Caddy.
 # - api.nimbostra.fr: public API (127.0.0.1:8000, nimbostra-api.service),
 #   CORS * set here (no CORSMiddleware in FastAPI).
 #
@@ -25,7 +25,7 @@
 }
 
 # Debug-only queries (several MB per answer): clusters with detail=true need
-# the private header. Import inside the /v1/* handle: respond runs before
+# the private header. Import inside the proxying handle: respond runs before
 # reverse_proxy in Caddy's directive order.
 (nimbostra_private) {
 	@private_without_key {
@@ -42,10 +42,22 @@ nimbostra.fr {
 	encode zstd gzip
 
 	# Starting point for the front, to adapt to its libraries and map tiles:
-	# the API on the same origin, IGN geocoding (Géoplateforme) for addresses.
+	# pages, place search and API on the same origin, IGN geocoding
+	# (Géoplateforme) for precise French addresses.
 	header Content-Security-Policy "default-src 'self'; connect-src 'self' https://data.geopf.fr; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
 
-	handle /v1/* {
+	# Scripts, styles, images: web/static copied to /var/www/nimbostra/static.
+	# No bundler, so no hashed file names: the browser revalidates each time
+	# (cheap with the ETag/Last-Modified of file_server).
+	handle /static/* {
+		root * /var/www/nimbostra
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# Everything else: the site's own uvicorn (nimbostra-web.service), which
+	# renders the pages and serves /places/* and /v1/*.
+	handle {
 		import nimbostra_private
 		reverse_proxy 127.0.0.1:8001 {
 			transport http {
@@ -53,17 +65,6 @@ nimbostra.fr {
 				response_header_timeout 30s
 			}
 		}
-	}
-
-	handle {
-		root * /var/www/nimbostra
-		# No bundler, so no hashed file names: the browser revalidates pages,
-		# scripts and styles every time (cheap thanks to ETag/Last-Modified).
-		@code path *.html *.js *.css /
-		header @code Cache-Control "no-cache"
-		# Place index (python -m ingest.places build): rebuilt rarely.
-		header /data/places/* Cache-Control "public, max-age=86400"
-		file_server
 	}
 
 	log {

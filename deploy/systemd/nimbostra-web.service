@@ -1,0 +1,23 @@
+# Web site nimbostra.fr (pages, place search and its own copy of the API under
+# /v1), on localhost only: Caddy is the front door. Own processes, so public
+# traffic on api.nimbostra.fr (nimbostra-api.service, port 8000) cannot slow it.
+[Unit]
+Description=Nimbostra: web site nimbostra.fr (uvicorn)
+After=network.target
+
+[Service]
+User=nimbostra
+Group=nimbostra
+WorkingDirectory=/opt/nimbostra/src
+EnvironmentFile=/opt/nimbostra/.env
+ExecStart=/opt/nimbostra/.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8001 --workers 2 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/data/zarr
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Prévisions {{ place.name }}{% if place.code.isdigit() %} ({{ place.code }}){% endif %} · Nimbostra{% endblock %}
+{% block head %}<link rel="canonical" href="{{ place.url }}">{% endblock %}
+{% block content %}
+<h1>{{ place.name }}</h1>
+<p>{{ place.admin }}</p>
+<script type="application/json" id="place">{{ place_json | safe }}</script>
+{% endblock %}
