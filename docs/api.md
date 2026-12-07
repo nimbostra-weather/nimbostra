@@ -59,7 +59,7 @@ routes : les scénarios multi-modèles sont servis par `/v1/clusters/point`.
 }
 ```
 
-### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7][&engine=synoptic][&detail=true]`
+### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7][&engine=synoptic][&detail=true][&alt_clusters=true]`
 
 Clusters multi-modèles au point (tubing d'Atger pondéré, méthode et
 paramètres dans `docs/clusters.md`), calculés à la demande sur le dernier
@@ -90,6 +90,14 @@ calcul par point mesurés sur le serveur (banc du 2026-12-04).
   correction d'altitude. Plusieurs Mo par réponse (3,2 Mo, 268 Ko
   compressés en synthétique) : pour le débogage. Absent ou `false` :
   réponse et `ETag` inchangés.
+- `alt_clusters=true` : tous les scénarios de chaque fenêtre (tubes et
+  « autres »). **Par défaut (depuis le 2026-12-07, choix de Lionel), seul le
+  scénario le plus probable** : `clusters` n'a qu'une entrée, `most_likely`
+  vaut 0, et `alternatives` résume les scénarios masqués (`count`,
+  `probability` totale, « autres » compris). La probabilité du scénario
+  affiché est celle du tubing complet, sans renormalisation : avec
+  `alternatives`, la somme fait 1. Les scénarios masqués peuvent peser plus
+  que le scénario affiché (ex. 0,43 affiché, 0,57 répartis en deux tubes).
 
 Paramètres du calcul (fichiers `config/clusters.yml` et `config/means.yml`, empreinte dans
 `config`) : **un tubing par fenêtre**, J-J+1 puis un par jour local jusqu'à
@@ -201,7 +209,7 @@ reçoit `304` tant qu'aucun nouveau run n'est publié. L'`ETag` est calculé à
 partir du run et des paramètres seulement, jamais du corps : le `timing`, qui
 change à chaque appel, ne le modifie donc pas. Le `304` est renvoyé avant toute
 lecture Zarr, sans corps ni `Server-Timing`. Pour `/v1/clusters/point`,
-l'`ETag` dépend aussi du run de chaque modèle (et du run précédent quand il sert), de `detail`, de l'empreinte de
+l'`ETag` dépend aussi du run de chaque modèle (et du run précédent quand il sert), de `detail`, d'`alt_clusters`, de l'empreinte de
 `config/clusters.yml` et `config/means.yml` et de la première heure de la série horaire : il change
 à chaque heure pleine. Pas de Redis à ce stade (lecture d'un point en
 ~20 ms, clusters en moins de 0,1 s).
