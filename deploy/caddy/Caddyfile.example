@@ -13,7 +13,7 @@
 #
 # No rate limiting for now: stock Caddy has none (see docs/exploitation.md).
 # NIMBOSTRA_PRIVATE_KEY (environment of the caddy service) guards the debug
-# queries; without it, Caddy refuses to start ({$VAR} is read at load time).
+# queries; without it, they are refused to everyone.
 
 (nimbostra_headers) {
 	header {
@@ -31,7 +31,8 @@
 	@private_without_key {
 		path /v1/clusters/point
 		query detail=true
-		not header X-Nimbostra-Key {$NIMBOSTRA_PRIVATE_KEY}
+		# Read at request time ({env.*}): an empty or missing key refuses everyone.
+		not expression `{env.NIMBOSTRA_PRIVATE_KEY} != "" && {http.request.header.X-Nimbostra-Key} == {env.NIMBOSTRA_PRIVATE_KEY}`
 	}
 	header @private_without_key Content-Type "application/json; charset=utf-8"
 	respond @private_without_key `{"detail":"requête réservée"}` 403
