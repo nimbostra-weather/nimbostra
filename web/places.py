@@ -1,4 +1,4 @@
-"""In-memory place index of the site, read from ``places.json.gz`` (ingest.places).
+"""In-memory place index of the site, read from ``places.json.gz`` (web.build_places).
 
 - ``search(q)``: places whose name (or another name) starts with the query,
   accents and case ignored, best ranked first (towns by population, then peaks
@@ -18,7 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from ingest.places import normalise
+from web.build_places import normalise
 
 TILE_DEG = 0.5
 EARTH_KM = 6371.0

@@ -1,7 +1,7 @@
 # Nimbostra behind Caddy: blocks to merge into the server's Caddyfile; the
 # other sites served by Caddy are untouched (docs/exploitation.md).
 #
-# - nimbostra.fr: web site (FastAPI + Jinja2, src/web) on its own uvicorn
+# - nimbostra.fr: web site (FastAPI + Jinja2, web/) on its own uvicorn
 #   (127.0.0.1:8001, nimbostra-web.service), with its own copy of the API
 #   under /v1: public traffic on api.nimbostra.fr never slows the site down.
 #   /static/* (web/static copied to /var/www/nimbostra/static) served by Caddy.

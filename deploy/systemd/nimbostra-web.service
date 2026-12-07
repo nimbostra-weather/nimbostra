@@ -8,7 +8,9 @@ After=network.target
 [Service]
 User=nimbostra
 Group=nimbostra
-WorkingDirectory=/opt/nimbostra/src
+# web/ is imported from the repository root, api/ingest/point from src/.
+WorkingDirectory=/opt/nimbostra
+Environment=PYTHONPATH=/opt/nimbostra/src
 EnvironmentFile=/opt/nimbostra/.env
 ExecStart=/opt/nimbostra/.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8001 --workers 2 --proxy-headers --forwarded-allow-ips 127.0.0.1
 Restart=on-failure

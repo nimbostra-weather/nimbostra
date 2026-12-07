@@ -1,10 +1,10 @@
 # Index des lieux du site
 
-Le site (`src/web`, docs/web.md) charge en mémoire un index des lieux pour la
+Le site (web/README.md) charge en mémoire un index des lieux pour la
 recherche (`/places/search`), le lieu le plus proche d'un point
 (`/places/nearest`) et les pages `/prevision/{lieu}/{code}`. L'index est un
 fichier, `$DATA_DIR/places/places.json.gz`, construit une fois par
-`python -m ingest.places build`. Pour les adresses précises en France, le
+`python -m web.build_places build`. Pour les adresses précises en France, le
 front peut compléter avec le géocodage de la Géoplateforme IGN
 (`https://data.geopf.fr/geocodage/search`, 50 requêtes/s par IP, France
 seulement), appelé directement depuis le navigateur.
@@ -64,8 +64,9 @@ partagés.
 ## Génération
 
 ```
-python -m ingest.places build            # télécharge dans $DATA_DIR/places/sources
-python -m ingest.places build --offline  # régénère depuis les fichiers déjà téléchargés
+# depuis la racine du dépôt
+PYTHONPATH=src python -m web.build_places build            # télécharge dans $DATA_DIR/places/sources
+PYTHONPATH=src python -m web.build_places build --offline  # régénère depuis les fichiers téléchargés
 ```
 
 Puis redémarrer le site (`systemctl restart nimbostra-web`). À relancer de

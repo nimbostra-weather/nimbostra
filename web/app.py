@@ -1,4 +1,4 @@
-"""Web site nimbostra.fr (FastAPI + Jinja2), docs/web.md.
+"""Web site nimbostra.fr (FastAPI + Jinja2), web/README.md.
 
 Pages rendered from the templates of ``web/templates`` (owned by the front):
 - ``GET /``: home page (``index.html``);
@@ -16,9 +16,10 @@ JSON for the pages' scripts:
 ``/static/*`` (``web/static``) is served here for local development; in
 production Caddy serves it from ``/var/www/nimbostra/static``.
 
-Run with ``uvicorn web.app:app`` from ``src`` (port 8001 in production). The
+Run with ``PYTHONPATH=src uvicorn web.app:app`` from the repository root (port
+8001 in production): ``web`` imports ``api``, ``ingest`` and ``point`` from ``src``. The
 place index comes from ``$DATA_DIR/places/places.json.gz`` (``python -m
-ingest.places build``); without it the site starts, the search answers 503 and
+web.build_places build``); without it the site starts, the search answers 503 and
 the forecast pages 404.
 """
 
@@ -38,12 +39,12 @@ from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ingest.dotenv import load_dotenv
-from ingest.places import OUTPUT_NAME, slugify
+from web.build_places import OUTPUT_NAME, slugify
 from web.places import PlaceIndex
 
 logger = logging.getLogger(__name__)
 
-WEB_DIR = Path(__file__).resolve().parents[2] / "web"
+WEB_DIR = Path(__file__).resolve().parent  # web/: templates and static next to the code
 PAGE_CACHE = "no-cache"  # templates change with deployments only; ETag-less, cheap
 JSON_CACHE = "public, max-age=86400"  # the place index changes rarely
 

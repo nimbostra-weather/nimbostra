@@ -10,7 +10,7 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "pyyaml>=6.0",
-    # Page templates of the web site (src/web).
+    # Page templates of the web site (web/).
     "jinja2>=3.1",
     # Pulled in by fastapi; 1.46.0 breaks fastapi 0.165.1 (get_logger signature).
     "opentelemetry-api<1.46",
@@ -31,5 +31,6 @@ line-length = 100
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["tests", "web/tests"]
+# web/ (site) is imported from the repository root, the rest from src/.
+pythonpath = ["src", "."]

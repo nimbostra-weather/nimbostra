@@ -1,10 +1,10 @@
-"""Place index build (ingest.places) on small synthetic GeoNames and La Poste files."""
+"""Place index build (web.build_places) on small synthetic GeoNames and La Poste files."""
 
 import gzip
 import json
 import zipfile
 
-from ingest.places import POSTCODES_FILE, load_places, main, normalise, slugify, write_index
+from web.build_places import POSTCODES_FILE, load_places, main, normalise, slugify, write_index
 
 
 def _geoname(gid, name, lat, lon, fclass, fcode, cc, a1, a2, pop, elev="", dem="-9999", a4=""):

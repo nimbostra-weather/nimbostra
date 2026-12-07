@@ -1,6 +1,7 @@
-"""GeoNames + La Poste postal codes -> place index of the web site (docs/lieux.md).
+"""GeoNames + La Poste postal codes -> place index of the web site (web/lieux.md).
 
-Built once (``python -m ingest.places build``) into
+Built once (``python -m web.build_places build``, from the repository root
+with ``PYTHONPATH=src``) into
 ``$DATA_DIR/places/places.json.gz``; the site (``web.app``) loads it in memory
 for the place search, the nearest place and the ``/prevision/{slug}/{code}``
 pages.

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
-from test_places import make_cache
-from test_point import make_store
+from test_build_places import make_cache
 
 from api.app import Settings
 from api.app import create_app as create_api
-from ingest.places import load_places, write_index
 from web.app import WEB_DIR, create_app
+from web.build_places import load_places, write_index
 from web.places import PlaceIndex
 
 
@@ -24,7 +23,6 @@ def index(tmp_path_factory):
 
 @pytest.fixture
 def client(tmp_path, index):
-    make_store(tmp_path / "arome")
     api = create_api(Settings(data_dir=tmp_path))
     return TestClient(create_app(api=api, places=index, web_dir=WEB_DIR))
 
@@ -85,7 +83,8 @@ def test_places_routes(client):
 
 def test_api_is_served_by_the_site(client):
     r = client.get("/v1/models")
-    assert r.status_code == 200 and r.json()["models"][0]["name"] == "arome"
+    # No run published in this test: the model is listed without one.
+    assert r.status_code == 200 and r.json()["models"][0]["run"] is None
     r = client.get("/v1/raw/inconnu/point", params={"lat": 45, "lon": 5})
     assert r.status_code == 404 and r.headers["content-type"].startswith("application/json")
 

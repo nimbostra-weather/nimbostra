@@ -1,24 +1,33 @@
 # Site web (nimbostra.fr)
 
-Le site est une petite application FastAPI (`src/web/app.py`) qui rend des
+Le site est une petite application FastAPI (`web/app.py`) qui rend des
 gabarits Jinja2. Le HTML, le CSS et le JavaScript (vanilla, modules ES, sans
 bundler) appartiennent au front ; le côté serveur ne fournit que les routes et
 les données.
 
 ## Organisation
 
+Tout le site est dans `web/`, à la racine du dépôt :
+
 ```
 web/
-├── templates/        gabarits Jinja2 (front)
-│   ├── base.html     squelette commun
-│   ├── index.html    accueil
+├── README.md           ce fichier
+├── lieux.md            index des lieux, adresses des pages
+├── app.py              routes des pages et de /places/*, API incluse sous /v1
+├── places.py           index des lieux en mémoire
+├── build_places.py     construction de l'index (GeoNames, La Poste)
+├── tests/              tests pytest du site
+├── templates/          gabarits Jinja2 (front)
+│   ├── base.html       squelette commun
+│   ├── index.html      accueil
 │   ├── prevision.html  page d'un lieu
 │   └── 404.html
-└── static/           JS, CSS, images, bibliothèques copiées (front)
-src/web/
-├── app.py            routes des pages et de /places/*, API incluse sous /v1
-└── places.py         index des lieux en mémoire (docs/lieux.md)
+└── static/             JS, CSS, images, bibliothèques copiées (front)
 ```
+
+Le paquet `web` s'importe depuis la racine du dépôt et utilise `api`,
+`ingest` et `point` de `src/` : les commandes se lancent depuis la racine
+avec `PYTHONPATH=src` (pytest le fait seul, voir `pyproject.toml`).
 
 Les gabarits fournis sont des ébauches minimales, à remplacer.
 
@@ -52,13 +61,12 @@ restent en JSON.
 ## Développement local
 
 ```
-cd src
-uvicorn web.app:app --reload --port 8001
+PYTHONPATH=src uvicorn web.app:app --reload --port 8001   # depuis la racine du dépôt
 ```
 
 puis <http://127.0.0.1:8001/prevision/chambery/73000>. Pages, fichiers
 statiques et API sont sur la même origine : pas de CORS, pas de Caddy en
-local. Sans index des lieux (`python -m ingest.places build`), le site
+local. Sans index des lieux (`PYTHONPATH=src python -m web.build_places build`), le site
 démarre mais la recherche répond 503 et les pages de lieu 404.
 
 ## Production
