@@ -56,6 +56,7 @@ _KEYS = {
         "distance",
         "tubing",
         "duplicates",
+        "previous_run",
         "synoptic",
     },
     "families.*": {"weight", "models"},
@@ -67,6 +68,7 @@ _KEYS = {
     "distance.variables.*": {"weight", "scale"},
     "tubing": {"central_radius", "central_std", "central_variance_fraction", "min_probability"},
     "duplicates.*": {"member", "when"},
+    "previous_run": {"half_life_hours"},
     "synoptic": {"windows", "box", "tubing", "spread", "single_when_empty"},
     "synoptic.windows.*": {"from_day", "to_day", "distance"},
     "synoptic.distance.*": {"weight", "scale", "box"},
@@ -168,6 +170,12 @@ class ClusterConfig:
     min_probability: float = 0.05
     # model -> (member number, model whose presence makes it a duplicate)
     duplicates: dict[str, tuple[int, str]] = field(default_factory=lambda: {"ifs-ens": (0, "ifs")})
+    # Previous run of every model (lagged ensemble): None, latest runs only;
+    # else its members join the window with an age factor 0.5 ** (age /
+    # half-life), age = hours between the model's latest run and this one.
+    # The family weight is unchanged: it is shared by every member of the
+    # family in proportion to these factors (tubing and means alike).
+    previous_half_life: float | None = None
     engine: str = "surface"
     # Synoptic engine: distance variables per day window (empty: ``variables``
     # everywhere), box of the box variables, spread and bimodality in the
@@ -232,7 +240,7 @@ class ClusterConfig:
                 raise ValueError(f"family {name}: weight >= 0, models listed once")
             seen |= set(models)
         self._check_averaging()
-        for name in ("central_std", "central_radius", "radius_per_weight"):
+        for name in ("central_std", "central_radius", "radius_per_weight", "previous_half_life"):
             value = getattr(self, name)
             if value is not None and value <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -365,6 +373,17 @@ class ClusterConfig:
         entry = self.families.get(family)
         return DEFAULT_FAMILY_WEIGHT if entry is None else float(entry[0])
 
+    @property
+    def previous_run(self) -> bool:
+        """True when the previous run of each model joins the clusters."""
+        return self.previous_half_life is not None
+
+    def age_factor(self, age_hours: float) -> float:
+        """Weight factor of a run ``age_hours`` older than its model's latest run."""
+        if self.previous_half_life is None or age_hours <= 0:
+            return 1.0
+        return 0.5 ** (age_hours / self.previous_half_life)
+
     def range_factor(self, share: float) -> float:
         """Weight factor when the window ends at ``share`` of the model's range."""
         if share <= self.decay_start:
@@ -417,6 +436,8 @@ def _fingerprint(cfg: ClusterConfig) -> str:
         "min_probability": cfg.min_probability,
         "duplicates": {k: list(v) for k, v in sorted(cfg.duplicates.items())},
     }
+    if cfg.previous_half_life is not None:  # only when set: fingerprint unchanged without
+        payload["previous_half_life"] = cfg.previous_half_life
     averaging = _averaging_payload(cfg)
     if averaging:
         # Only when set: the fingerprint of a file without (or with neutral)
@@ -499,7 +520,9 @@ def from_dict(data: dict, means: dict | None = None) -> ClusterConfig:
     tubing = _check_keys(data.get("tubing"), "tubing")
     hourly = _check_keys(data.get("hourly"), "hourly")
     windows = _check_keys(data.get("windows"), "windows")
+    previous = _check_keys(data.get("previous_run"), "previous_run")
     kwargs: dict = {
+        "previous_half_life": _opt_float(previous.get("half_life_hours")),
         "decay_start": float(decay.get("start", 0.75)),
         "decay_floor": float(decay.get("floor", 0.5)),
         "step_hours": int(data.get("step_hours", 3)),

@@ -36,7 +36,7 @@ import random
 import statistics
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -179,12 +179,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--verbose", action="store_true", help="print every point's clusters")
+    parser.add_argument(
+        "--no-previous",
+        action="store_true",
+        help="latest runs only, even with previous_run in clusters.yml",
+    )
     args = parser.parse_args(argv)
 
     load_dotenv()
     data_dir = Path(os.environ.get("DATA_DIR", "data/zarr"))
     base = cluster_config.load(args.config)
     syn = cluster_config.load(args.config, engine="synoptic") if args.engine != "surface" else None
+    if args.no_previous:
+        base = replace(base, previous_half_life=None, fingerprint="")
+        syn = None if syn is None else replace(syn, previous_half_life=None, fingerprint="")
+    previous = base.previous_run
     run_surface = args.engine != "synoptic"
     configs = [base.with_criterion(c) for c in args.criterion] if args.criterion else [base]
     if args.centering:
@@ -221,15 +230,17 @@ def main(argv: list[str] | None = None) -> int:
             now = _latest(stores) + timedelta(hours=1)
             box = box_plan(lat, lon, syn, now)
         t0 = time.perf_counter()
-        reads, errors = read_models(stores, lat, lon, box)
+        reads, errors = read_models(stores, lat, lon, box, previous=previous)
         read_total_cold.append((time.perf_counter() - t0) * 1000)
         for _ in range(args.repeat):
             t0 = time.perf_counter()
-            reads, errors = read_models(stores, lat, lon, box)
+            reads, errors = read_models(stores, lat, lon, box, previous=previous)
             read_total_warm.append((time.perf_counter() - t0) * 1000)
             if box is not None and reads and any(r.box for r in reads):
                 read_box.append(reads[0].box_ms)
             for r in reads:
+                if r.previous:
+                    continue
                 alone[r.model].append(read_model(stores[r.model], lat, lon).read_ms)
         if errors and show:
             for m, e in errors.items():

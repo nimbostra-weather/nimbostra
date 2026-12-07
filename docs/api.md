@@ -59,11 +59,12 @@ routes : les scénarios multi-modèles sont servis par `/v1/clusters/point`.
 }
 ```
 
-### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7][&engine=synoptic]`
+### `GET /v1/clusters/point?lat=&lon=[&alt=][&tz=Europe/Paris][&models=pearp,ifs-ens][&until_day=7][&engine=synoptic][&detail=true]`
 
 Clusters multi-modèles au point (tubing d'Atger pondéré, méthode et
 paramètres dans `docs/clusters.md`), calculés à la demande sur le dernier
-run de chaque modèle servi. Pas de Redis : ~35 ms de lecture et ~35 ms de
+run de chaque modèle servi et, avec `previous_run` dans `config/clusters.yml`,
+sur le run précédent, de poids plus faible (`docs/clusters.md`, « Run précédent »). Pas de Redis : ~35 ms de lecture et ~35 ms de
 calcul par point mesurés sur le serveur (banc du 2026-12-04).
 
 - `alt` (m) : altitude cible de la correction de t2m ; sinon le MNT, sinon
@@ -83,6 +84,12 @@ calcul par point mesurés sur le serveur (banc du 2026-12-04).
   `cloud_l` et `cloud_total` ajoutent `prob_above_50` et `bimodal`. Fenêtre
   sèche : un seul cluster (`distance.single`). Valeur inconnue : `422` ;
   section `synoptic` absente du fichier : `400`.
+- `detail=true` : pour chaque cluster, série et échéance, une ligne par
+  membre `[modèle, run, membre, valeur brute, poids dans la moyenne]`
+  (`detail`, `hourly.detail`, colonnes dans `detail_columns`) ; t2m sans
+  correction d'altitude. Plusieurs Mo par réponse (3,2 Mo, 268 Ko
+  compressés en synthétique) : pour le débogage. Absent ou `false` :
+  réponse et `ETag` inchangés.
 
 Paramètres du calcul (fichiers `config/clusters.yml` et `config/means.yml`, empreinte dans
 `config`) : **un tubing par fenêtre**, J-J+1 puis un par jour local jusqu'à
@@ -194,7 +201,7 @@ reçoit `304` tant qu'aucun nouveau run n'est publié. L'`ETag` est calculé à
 partir du run et des paramètres seulement, jamais du corps : le `timing`, qui
 change à chaque appel, ne le modifie donc pas. Le `304` est renvoyé avant toute
 lecture Zarr, sans corps ni `Server-Timing`. Pour `/v1/clusters/point`,
-l'`ETag` dépend aussi du run de chaque modèle, de l'empreinte de
+l'`ETag` dépend aussi du run de chaque modèle (et du run précédent quand il sert), de `detail`, de l'empreinte de
 `config/clusters.yml` et `config/means.yml` et de la première heure de la série horaire : il change
 à chaque heure pleine. Pas de Redis à ce stade (lecture d'un point en
 ~20 ms, clusters en moins de 0,1 s).
