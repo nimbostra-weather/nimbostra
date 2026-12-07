@@ -869,3 +869,37 @@ def test_cluster_days_fails_only_when_no_window_works():
     reads = [_read("arome", [0], last=12)]
     with pytest.raises(ValueError, match="no model covers"):
         engine.cluster_days(reads, 45.9, 6.1, cfg, now=RUN + 1 * H)
+
+
+def _hourly_reference(values, times, hours, max_gap_hours):
+    """Member by member, hour by hour: the reference of the vectorised version."""
+    t = np.array([x.timestamp() for x in times])
+    out = np.full((values.shape[0], len(hours)), np.nan)
+    native = np.zeros(out.shape, dtype=bool)
+    for m in range(values.shape[0]):
+        ok = ~np.isnan(values[m])
+        tk, vk = t[ok], values[m, ok]
+        for j, h in enumerate(hours):
+            x = h.timestamp()
+            i = int(np.searchsorted(tk, x, side="left"))
+            if i < tk.size and tk[i] == x:
+                out[m, j], native[m, j] = vk[i], True
+            elif 0 < i < tk.size and tk[i] - tk[i - 1] <= max_gap_hours * 3600:
+                f = (x - tk[i - 1]) / (tk[i] - tk[i - 1])
+                out[m, j] = vk[i - 1] + f * (vk[i] - vk[i - 1])
+    return out, native
+
+
+def test_hourly_instant_vectorised_matches_reference_with_mixed_gaps():
+    rng = np.random.default_rng(5)
+    for _ in range(50):
+        leads = sorted(set(rng.integers(0, 60, 25).tolist()))
+        times = [RUN + h * H for h in leads]
+        v = rng.normal(size=(int(rng.integers(1, 6)), len(leads)))
+        v[rng.random(v.shape) < 0.3] = np.nan  # a different gap pattern per member
+        hours = [RUN + h * H + timedelta(minutes=30 * (h % 2)) for h in range(-2, 64)]
+        gap = int(rng.integers(1, 6))
+        got = align.hourly_instant(v, times, hours, gap)
+        want = _hourly_reference(v, times, hours, gap)
+        np.testing.assert_array_equal(got[0], want[0])
+        np.testing.assert_array_equal(got[1], want[1])

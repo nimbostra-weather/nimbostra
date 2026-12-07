@@ -77,15 +77,42 @@ avec la même altitude cible (le MNT n'est interrogé qu'une fois).
 Mesuré en local sur un Zarr de 15 variables × 52 échéances, chunks 32 × 32 :
 18 ms en médiane et 24 ms au 95e centile par point, dérivés et JSON compris.
 
-Les chunks de toutes les variables sont lus en une seule passe de la boucle
-asynchrone de zarr (`point.reader.fetch`, `read_many`) : lire tableau par
-tableau coûte un aller-retour vers le fil d'entrées-sorties de zarr par
-tableau, et les lectures et décompressions s'enchaînent au lieu de se
-recouvrir. Les clusters lisent ainsi tous les modèles d'un coup
-(`clusters.engine.read_models`). `fetch` s'appuie sur `zarr.core.sync.sync`,
-la fonction interne qu'utilise `Array.__getitem__` : à revérifier lors d'une
-montée de version majeure de zarr (les tests de `test_point.py` la
-couvrent).
+### Lecture directe des chunks
+
+`point.reader.fetch` lit lui-même les chunks des tableaux écrits par les
+conversions (Zarr v3, stockage local, grille de chunks régulière, codecs
+`bytes` + `zstd` ou `bytes` seul) : fichiers de chunks lus et décompressés
+dans un pool de fils (numcodecs relâche le GIL), puis découpés avec numpy.
+Tout autre tableau (sharding, autre codec, stockage distant) passe par
+zarr, en une seule passe de sa boucle asynchrone (`_zarr_fetch`).
+`NIMBOSTRA_ZARR_READ=1` fait tout passer par zarr (secours).
+
+Raison (mesures du 2026-12-07, données synthétiques de même forme, mêmes
+chunks et même compression que les vraies, 11 modèles × 2 runs) : zarr-python
+coûte ~1,5 à 2 ms par tableau lu, quelle que soit sa taille. La route
+clusters lit ~200 tableaux (11 modèles × 2 runs × ~9 variables) : ce coût
+fixe, et non les entrées-sorties ni la décompression, faisait l'essentiel
+du temps de lecture.
+
+| Lecture des 11 modèles × 2 runs | zarr | lecture directe |
+|---|---|---|
+| chunks actuels (32 × 32 ; ensembles 8 × 8) | 178 ms | 84 ms |
+| chunks 16 × 16 ; ensembles 4 × 4 | 167 ms | 83 ms |
+| chunks 8 × 8 ; ensembles 2 × 2 | 177 ms | 100 ms |
+| sharding, sous-chunk d'un point | 386 ms | (passe par zarr) |
+
+Des chunks plus petits ne gagnent rien ici : la disposition actuelle
+(toutes les échéances d'un point contiguës dans un chunk) n'est pas la
+cause, et le sharding de zarr-python est plus lent. Une requête décompresse
+pourtant ~85 Mo pour en garder ~100 Ko : à revoir si la décompression
+redevient le poste principal.
+
+Les résultats sont identiques au bit près à ceux de zarr
+(`tests/test_direct_read.py`, et réponses complètes de `/v1/clusters/point`
+comparées avant et après). La lecture directe suppose la disposition des
+fichiers de zarr v3 (`encode_chunk_key`, chunks de bord écrits en entier,
+chunk absent = valeur de remplissage) : à revérifier lors d'une montée de
+version majeure de zarr.
 
 ## MNT Copernicus GLO-90
 
