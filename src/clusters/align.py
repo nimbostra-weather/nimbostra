@@ -115,14 +115,24 @@ def gust(series: dict[str, np.ndarray]) -> np.ndarray | None:
 # cluster means can give it a lower weight.
 
 
-def _known_neighbours(t_known: np.ndarray, h: float, max_gap: float) -> tuple[int, int] | None:
-    """Indices of the known times around ``h`` (equal if exact), None if too far apart."""
-    i = int(np.searchsorted(t_known, h, side="left"))
-    if i < t_known.size and t_known[i] == h:
-        return i, i
-    if i == 0 or i == t_known.size or t_known[i] - t_known[i - 1] > max_gap:
-        return None
-    return i - 1, i
+def _mask_groups(values: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Members grouped by their pattern of stored values: (member rows, known times).
+
+    Members of one model nearly always share it (NaN at the run start only), so
+    the time search below runs once per group, not once per member.
+    """
+    known = ~np.isnan(values)
+    if known.shape[0] == 0:
+        return []
+    if (known == known[0]).all():
+        return [(np.arange(known.shape[0]), known[0])]
+    patterns, inverse = np.unique(known, axis=0, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    return [(np.flatnonzero(inverse == k), patterns[k]) for k in range(len(patterns))]
+
+
+def _timestamps(times: Sequence[datetime]) -> np.ndarray:
+    return np.array([x.timestamp() for x in times], dtype=float)
 
 
 def hourly_instant(
@@ -130,22 +140,30 @@ def hourly_instant(
 ) -> tuple[np.ndarray, np.ndarray]:
     """(member, hour) values and native mask: exact value, else linear in time between
     the surrounding stored values if at most ``max_gap_hours`` apart, else NaN."""
-    t = np.array([x.timestamp() for x in times])
+    t = _timestamps(times)
+    h = _timestamps(hours)
     out = np.full((values.shape[0], len(hours)), np.nan)
     native = np.zeros(out.shape, dtype=bool)
-    for m in range(values.shape[0]):
-        ok = ~np.isnan(values[m])
-        tk, vk = t[ok], values[m, ok]
-        for j, h in enumerate(hours):
-            nb = _known_neighbours(tk, h.timestamp(), max_gap_hours * 3600)
-            if nb is None:
-                continue
-            a, b = nb
-            if a == b:
-                out[m, j], native[m, j] = vk[a], True
-            else:
-                x = (h.timestamp() - tk[a]) / (tk[b] - tk[a])
-                out[m, j] = vk[a] + x * (vk[b] - vk[a])
+    max_gap = max_gap_hours * 3600
+    for rows, ok in _mask_groups(values):
+        tk = t[ok]
+        n = tk.size
+        if n == 0:
+            continue
+        vk = values[np.ix_(rows, np.flatnonzero(ok))]
+        i = np.searchsorted(tk, h, side="left")
+        hi = np.minimum(i, n - 1)
+        lo = np.maximum(i - 1, 0)
+        exact = (i < n) & (tk[hi] == h)
+        inner = ~exact & (i > 0) & (i < n) & (tk[hi] - tk[lo] <= max_gap)
+        a = np.where(exact, hi, lo)
+        span = np.where(inner, tk[hi] - tk[a], 1.0)
+        x = (h - tk[a]) / span
+        va, vb = vk[:, a], vk[:, hi]
+        value = np.where(exact, va, va + x * (vb - va))
+        cols = np.flatnonzero(exact | inner)
+        out[np.ix_(rows, cols)] = value[:, cols]
+        native[np.ix_(rows, np.flatnonzero(exact))] = True
     return out, native
 
 
@@ -180,15 +198,19 @@ def hourly_max(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Hourly maximum: the stored value at the hour, else the next stored value within
     ``max_gap_hours`` (the maximum over the longer step that contains the hour)."""
-    t = np.array([x.timestamp() for x in times])
+    t = _timestamps(times)
+    h = _timestamps(hours)
     out = np.full((values.shape[0], len(hours)), np.nan)
     native = np.zeros(out.shape, dtype=bool)
-    for m in range(values.shape[0]):
-        ok = ~np.isnan(values[m])
-        tk, vk = t[ok], values[m, ok]
-        for j, h in enumerate(hours):
-            i = int(np.searchsorted(tk, h.timestamp(), side="left"))
-            if i < tk.size and tk[i] - h.timestamp() < max_gap_hours * 3600:
-                out[m, j] = vk[i]
-                native[m, j] = tk[i] == h.timestamp()
+    for rows, ok in _mask_groups(values):
+        tk = t[ok]
+        if tk.size == 0:
+            continue
+        vk = values[np.ix_(rows, np.flatnonzero(ok))]
+        i = np.searchsorted(tk, h, side="left")
+        ic = np.minimum(i, tk.size - 1)
+        hit = (i < tk.size) & (tk[ic] - h < max_gap_hours * 3600)
+        cols = np.flatnonzero(hit)
+        out[np.ix_(rows, cols)] = vk[:, ic[cols]]
+        native[np.ix_(rows, cols)] = (tk[ic[cols]] == h[cols])[None, :]
     return out, native

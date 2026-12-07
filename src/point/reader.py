@@ -28,11 +28,14 @@ nearest cells).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+import os
 import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,7 +43,10 @@ from typing import Literal
 
 import numpy as np
 import zarr
+from numcodecs import Zstd
+from zarr.codecs import BytesCodec, ZstdCodec
 from zarr.core.sync import sync as zarr_sync
+from zarr.storage import LocalStore
 
 from point import derived
 from point.cells import CellIndex
@@ -219,13 +225,8 @@ def _async(array: zarr.Array):
     return array.async_array if hasattr(array, "async_array") else array._async_array
 
 
-def fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
-    """Read several (array, selection) at once: one pass of Zarr's event loop.
-
-    ``array[selection]`` costs a round trip to Zarr's I/O thread per call, and
-    the chunks are then read and decompressed one array after the other.
-    Gathered, the file reads and the decompressions of every array overlap.
-    """
+def _zarr_fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
+    """Read several (array, selection) with Zarr: one pass of its event loop."""
     if not items:
         return []
 
@@ -238,6 +239,160 @@ def fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
         return await asyncio.gather(*(get(a, sel) for a, sel in items))
 
     return [np.asarray(v) for v in zarr_sync(gather())]
+
+
+# Direct chunk reads. Zarr's Python machinery costs ~1.5-2 ms per array read,
+# whatever its size; the clusters read ~200 arrays (11 models x 2 runs x ~9
+# variables), so this overhead, not the I/O or the decompression, was most of
+# the read time (docs/lecture-point.md, "Lecture directe des chunks"). Arrays
+# written by the conversions (Zarr v3, local store, regular chunks, bytes +
+# zstd) are read here: chunk files read and decompressed in a thread pool
+# (numcodecs releases the GIL), then sliced with numpy. Any other array
+# (sharding, other codecs, remote store) goes through Zarr.
+_ZSTD = Zstd()
+_POOL: ThreadPoolExecutor | None = None
+_POOL_LOCK = threading.Lock()
+
+
+def _pool() -> ThreadPoolExecutor:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            workers = min(8, os.cpu_count() or 1)
+            _POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="chunks")
+        return _POOL
+
+
+@dataclass
+class _Direct:
+    """Plan of a direct read: wanted indices per axis and chunk files to read."""
+
+    dtype: np.dtype
+    chunk_shape: tuple[int, ...]
+    fill: object
+    index: list[np.ndarray]  # wanted indices along each axis
+    squeeze: tuple  # integer selections: axis dropped from the result
+    keys: list[tuple[int, ...]]  # chunk coordinates
+    files: list[str]
+
+
+def _direct_plan(array: zarr.Array, sel: tuple) -> _Direct | None:
+    """Plan of ``array[sel]`` read without Zarr, or None if the array needs Zarr."""
+    meta = array.metadata
+    store = array.store_path.store
+    if getattr(meta, "zarr_format", None) != 3 or not isinstance(store, LocalStore):
+        return None
+    # Regular grid only (``RegularChunkGrid``, ``RegularChunkGridMetadata`` since zarr 3.4).
+    chunks = getattr(meta.chunk_grid, "chunk_shape", None)
+    if chunks is None or not type(meta.chunk_grid).__name__.startswith("Regular"):
+        return None
+    codecs = meta.codecs
+    if not codecs or not isinstance(codecs[0], BytesCodec) or len(codecs) > 2:
+        return None  # sharding, transpose, filters...
+    if len(codecs) == 2 and not isinstance(codecs[1], ZstdCodec):
+        return None
+    dtype = np.dtype(array.dtype)
+    if dtype.kind not in "biuf":
+        return None
+    if dtype.itemsize > 1:
+        endian = getattr(codecs[0].endian, "value", codecs[0].endian)  # enum before zarr 3.4
+        dtype = dtype.newbyteorder(">" if endian == "big" else "<")
+    shape = array.shape
+    if len(sel) < len(shape):
+        sel = (*sel, *(slice(None),) * (len(shape) - len(sel)))
+    if len(sel) != len(shape):
+        return None
+    index, squeeze = [], []
+    for size, s in zip(shape, sel, strict=True):
+        if isinstance(s, slice):
+            index.append(np.arange(*s.indices(size)))
+            squeeze.append(slice(None))
+        elif isinstance(s, (int, np.integer)) and 0 <= s < size:
+            index.append(np.array([int(s)]))
+            squeeze.append(0)
+        elif isinstance(s, np.ndarray) and s.ndim == 1 and s.dtype.kind in "iu":
+            if s.size and (s.min() < 0 or s.max() >= size):
+                return None
+            index.append(s.astype(np.int64))
+            squeeze.append(slice(None))
+        else:
+            return None
+    keys = list(
+        itertools.product(*(np.unique(i // c).tolist() for i, c in zip(index, chunks, strict=True)))
+    )
+    base = os.path.join(str(store.root), array.store_path.path)
+    files = [os.path.join(base, meta.encode_chunk_key(k)) for k in keys]
+    return _Direct(dtype, tuple(chunks), meta.fill_value, index, tuple(squeeze), keys, files)
+
+
+def _read_chunk(path: str, compressed: bool) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except FileNotFoundError:  # never written: fill value
+        return None
+    return _ZSTD.decode(data) if compressed else data
+
+
+def _contiguous(i: np.ndarray) -> bool:
+    return i.size > 0 and int(i[-1]) - int(i[0]) == i.size - 1 and bool(np.all(np.diff(i) == 1))
+
+
+def _as_slice(i: np.ndarray) -> slice:
+    return slice(int(i[0]), int(i[-1]) + 1)
+
+
+def _assemble(plan: _Direct, raws: list[bytes | None]) -> np.ndarray:
+    out = np.full([i.size for i in plan.index], plan.fill, dtype=plan.dtype.newbyteorder("="))
+    for key, raw in zip(plan.keys, raws, strict=True):
+        if raw is None:
+            continue
+        block = np.frombuffer(raw, dtype=plan.dtype).reshape(plan.chunk_shape)
+        dst, src = [], []
+        for i, k, c in zip(plan.index, key, plan.chunk_shape, strict=True):
+            inside = (i // c) == k
+            dst.append(np.flatnonzero(inside))
+            src.append(i[inside] - k * c)
+        if all(_contiguous(d) and _contiguous(x) for d, x in zip(dst, src, strict=True)):
+            # Plain slices (regular grids): a view, much cheaper than np.ix_.
+            out[tuple(_as_slice(d) for d in dst)] = block[tuple(_as_slice(x) for x in src)]
+        else:  # scattered cells of an ICON grid
+            out[np.ix_(*dst)] = block[np.ix_(*src)]
+    return out[plan.squeeze]
+
+
+def fetch(items: Sequence[tuple[zarr.Array, tuple]]) -> list[np.ndarray]:
+    """Read several (array, selection) at once.
+
+    Arrays in the conversions' layout are read directly (``_direct_plan``):
+    every chunk file of every array read and decompressed in one thread pool
+    pass. The others go through one pass of Zarr's event loop
+    (``array[selection]`` alone costs a round trip to Zarr's I/O thread per
+    call). ``NIMBOSTRA_ZARR_READ=1`` sends everything through Zarr.
+    """
+    if not items:
+        return []
+    if os.environ.get("NIMBOSTRA_ZARR_READ") == "1":
+        return _zarr_fetch(items)
+    plans = [_direct_plan(a, sel) for a, sel in items]
+    out: list[np.ndarray | None] = [None] * len(items)
+    slow = [k for k, p in enumerate(plans) if p is None]
+    for k, v in zip(slow, _zarr_fetch([items[k] for k in slow]), strict=True):
+        out[k] = v
+    tasks = [
+        (path, len(items[k][0].metadata.codecs) == 2)
+        for k, p in enumerate(plans)
+        if p is not None
+        for path in p.files
+    ]
+    raws = list(_pool().map(lambda t: _read_chunk(*t), tasks)) if tasks else []
+    pos = 0
+    for k, p in enumerate(plans):
+        if p is None:
+            continue
+        out[k] = _assemble(p, raws[pos : pos + len(p.files)])
+        pos += len(p.files)
+    return out  # type: ignore[return-value]
 
 
 # --------------------------------------------------------------------------- interpolation

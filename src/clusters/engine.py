@@ -631,9 +631,15 @@ def mean_weights(
     boost, per-parameter multiplier (config/means.yml).
     Membership and probabilities never use these factors.
     """
-    return np.array(
-        [m.weight * config.mean_factor(m.model, m.deterministic, field_name) for m in members]
-    )
+    factors: dict[tuple[str, bool], float] = {}  # a few models, many members
+    out = np.empty(len(members))
+    for k, m in enumerate(members):
+        key = (m.model, m.deterministic)
+        f = factors.get(key)
+        if f is None:
+            f = factors[key] = config.mean_factor(m.model, m.deterministic, field_name)
+        out[k] = m.weight * f
+    return out
 
 
 def weighted_quantiles(values: np.ndarray, w: np.ndarray, qs: tuple[float, ...]) -> np.ndarray:
@@ -959,9 +965,10 @@ def cluster_point(
         for t, p in zip(tb.tubes, tube_shares, strict=True)
         if p < config.min_probability and p < best
     ]
+    small_ids = {id(t) for t, _ in small}
+    grouped = len(small) >= config.others_min_tubes
     for tube, share in zip(tb.tubes, tube_shares, strict=True):
-        grouped = len(small) >= config.others_min_tubes
-        if config.min_probability > 0 and any(tube is t for t, _ in small) and grouped:
+        if config.min_probability > 0 and id(tube) in small_ids and grouped:
             continue
         ext = a.members[tube.extreme]
         clusters.append(
