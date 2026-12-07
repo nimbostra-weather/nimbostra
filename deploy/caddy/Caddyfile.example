@@ -1,22 +1,119 @@
-# Nimbostra: API behind Caddy. To merge into the server's Caddyfile;
-# the other sites served by Caddy are untouched.
+# Nimbostra behind Caddy: blocks to merge into the server's Caddyfile; the
+# other sites served by Caddy are untouched (docs/exploitation.md).
+#
+# - nimbostra.fr: static web front (web/public copied to /var/www/nimbostra)
+#   and the API for the site itself under /v1, relayed to its own uvicorn
+#   (127.0.0.1:8001, nimbostra-api-web.service): public traffic on
+#   api.nimbostra.fr never slows the site down.
+# - api.nimbostra.fr: public API (127.0.0.1:8000, nimbostra-api.service),
+#   CORS * set here (no CORSMiddleware in FastAPI).
+#
+# The server's own api.nimbostra.fr block (405 on writes, CSP, handle_errors)
+# is richer; only the routing below matters for the front.
 #
 # No rate limiting for now: stock Caddy has none (see docs/exploitation.md).
+# NIMBOSTRA_PRIVATE_KEY (environment of the caddy service) guards the debug
+# queries; without it, Caddy refuses to start ({$VAR} is read at load time).
+
+(nimbostra_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# Debug-only queries (several MB per answer): clusters with detail=true need
+# the private header. Import inside the /v1/* handle: respond runs before
+# reverse_proxy in Caddy's directive order.
+(nimbostra_private) {
+	@private_without_key {
+		path /v1/clusters/point
+		query detail=true
+		not header X-Nimbostra-Key {$NIMBOSTRA_PRIVATE_KEY}
+	}
+	header @private_without_key Content-Type "application/json; charset=utf-8"
+	respond @private_without_key `{"detail":"requête réservée"}` 403
+}
 
 nimbostra.fr {
+	import nimbostra_headers
 	encode zstd gzip
 
+	# Starting point for the front, to adapt to its libraries and map tiles:
+	# the API on the same origin, IGN geocoding (Géoplateforme) for addresses.
+	header Content-Security-Policy "default-src 'self'; connect-src 'self' https://data.geopf.fr; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+
 	handle /v1/* {
-		reverse_proxy 127.0.0.1:8000
+		import nimbostra_private
+		reverse_proxy 127.0.0.1:8001 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 30s
+			}
+		}
 	}
 
-	# Static front-end (later step).
 	handle {
 		root * /var/www/nimbostra
+		# No bundler, so no hashed file names: the browser revalidates pages,
+		# scripts and styles every time (cheap thanks to ETag/Last-Modified).
+		@code path *.html *.js *.css /
+		header @code Cache-Control "no-cache"
+		# Place index (python -m ingest.places build): rebuilt rarely.
+		header /data/places/* Cache-Control "public, max-age=86400"
 		file_server
 	}
 
 	log {
-		output file /var/log/caddy/nimbostra.log
+		output file /var/log/caddy/nimbostra.fr.log {
+			roll_size 50MiB
+			roll_keep 10
+			roll_keep_for 720h
+		}
+		format json
+	}
+}
+
+api.nimbostra.fr {
+	import nimbostra_headers
+	header {
+		# Read-only public API, no cookies, no auth: any site may call it.
+		Access-Control-Allow-Origin "*"
+		Access-Control-Expose-Headers "ETag, Server-Timing"
+		Timing-Allow-Origin "*"
+	}
+	encode zstd gzip
+
+	@preflight method OPTIONS
+	handle @preflight {
+		header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+		header Access-Control-Allow-Headers "If-None-Match, Content-Type"
+		header Access-Control-Max-Age "86400"
+		respond 204
+	}
+
+	handle /v1/* {
+		import nimbostra_private
+		reverse_proxy 127.0.0.1:8000 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 30s
+			}
+		}
+	}
+
+	handle / {
+		redir /v1/docs 302
+	}
+
+	log {
+		output file /var/log/caddy/api.nimbostra.fr.log {
+			roll_size 50MiB
+			roll_keep 10
+			roll_keep_for 720h
+		}
+		format json
 	}
 }
