@@ -7,7 +7,7 @@ dependencies = [
     "numpy>=2.0",
     "zarr>=3.0",
     "eccodes>=2.37",
-    "fastapi>=0.115",
+    "fastapi>=0.165.1",
     "uvicorn>=0.30",
     "pyyaml>=6.0",
     # Page templates of the web site (web/).
