@@ -506,6 +506,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "dans la moyenne). Réponse de plusieurs Mo : débogage seulement."
             ),
         ] = False,
+        alt_clusters: Annotated[
+            bool,
+            Query(
+                description="true : tous les scénarios de chaque fenêtre. Par défaut, seul "
+                "le plus probable, avec le nombre et la probabilité totale des autres "
+                "(alternatives)."
+            ),
+        ] = False,
     ) -> Response:
         """Weighted Atger tubing over every model at the point (docs/clusters.md).
 
@@ -553,7 +561,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine,
             cfg.fingerprint,
             f"{_next_hour(now):%Y%m%dT%H}",
-            *(["detail"] if detail else []),  # the default ETag is unchanged
+            *(["detail"] if detail else []),
+            *(["alt"] if alt_clusters else []),
         )
         if (hit := _not_modified(request, etag)) is not None:
             return hit
@@ -591,12 +600,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, f"clusters impossibles : {exc}") from exc
         timer.record(result.timing)
         body = result.body
+        if not alt_clusters:
+            _most_likely_only(body)
         body["unavailable_models"] = unavailable
         used = {m["model"] for w in body["windows"] for m in w.get("models", [])}
         body["attribution"] = attribution(m for m in runs if m in used)
         return _cached(request, body, etag, timer)
 
     return app
+
+
+def _most_likely_only(body: dict) -> None:
+    """Keep each window's most likely cluster only (the default of the clusters route).
+
+    Its probability is unchanged (the tubing ran on every member); the others,
+    "others" included, are summed up in ``alternatives``: how many, their
+    total probability. ``most_likely`` becomes 0.
+    """
+    for w in body["windows"]:
+        clusters = w.get("clusters")
+        if not clusters:
+            continue
+        best = clusters[w["most_likely"]]
+        rest = [c for k, c in enumerate(clusters) if k != w["most_likely"]]
+        w["clusters"] = [best]
+        w["most_likely"] = 0
+        w["alternatives"] = {
+            "count": len(rest),
+            "probability": round(sum(c["probability"] for c in rest), 3),
+        }
 
 
 app = create_app()

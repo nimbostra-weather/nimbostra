@@ -154,3 +154,21 @@ def test_clusters_synoptic_engine_not_configured(tmp_path):
     r = client.get("/v1/clusters/point", params={**PARAMS, "engine": "synoptic"})
     assert r.status_code == 400
     assert client.get("/v1/clusters/point", params=PARAMS).status_code == 200
+
+
+def test_clusters_show_the_most_likely_scenario_unless_alt_clusters(tmp_path):
+    client, _ = _app(tmp_path, cfg=ClusterConfig(central_radius=0.3))  # several clusters
+    r = client.get("/v1/clusters/point", params=PARAMS)
+    full = client.get("/v1/clusters/point", params={**PARAMS, "alt_clusters": "true"})
+    assert r.status_code == full.status_code == 200
+    w, wf = r.json()["windows"][0], full.json()["windows"][0]
+    assert len(wf["clusters"]) > 1 and "alternatives" not in wf
+    best = wf["clusters"][wf["most_likely"]]
+    assert w["clusters"] == [best] and w["most_likely"] == 0
+    rest = [c["probability"] for k, c in enumerate(wf["clusters"]) if k != wf["most_likely"]]
+    assert w["alternatives"] == {"count": len(rest), "probability": pytest.approx(sum(rest))}
+    # the probability of the scenario shown is the one of the full tubing
+    assert w["clusters"][0]["probability"] + w["alternatives"]["probability"] == pytest.approx(
+        1.0, abs=0.01
+    )
+    assert r.headers["etag"] != full.headers["etag"]

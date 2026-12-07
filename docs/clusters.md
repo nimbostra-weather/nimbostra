@@ -417,7 +417,10 @@ tubes regroupés (`tubes`), leurs extrêmes, et la moyenne pondérée de
 l'union de leurs membres (mêmes séries et même sourcing qu'un tube). Un
 tube isolé sous le seuil reste tel quel (rien à regrouper), et le cluster
 le plus probable n'est jamais regroupé. « autres » n'est jamais le
-scénario le plus probable (`most_likely`).
+scénario le plus probable (`most_likely`). La route d'API ne renvoie par
+défaut que ce scénario, les autres étant résumés dans `alternatives`
+(nombre, probabilité totale) ; `alt_clusters=true` les renvoie tous
+(`docs/api.md`).
 
 ### Variables hors distance
 
