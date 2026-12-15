@@ -1,0 +1,32 @@
+{
+  // Terminal > Exécuter la tâche… : voir web/developpement.md.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Site : lancer (démo)",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["-m", "web.dev"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "isBackground": true,
+      "problemMatcher": [],
+      "group": { "kind": "build", "isDefault": true }
+    },
+    {
+      "label": "Site : reconstruire les données de démo",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["-m", "web.demo", "build"],
+      "options": { "cwd": "${workspaceFolder}", "env": { "PYTHONPATH": "${workspaceFolder}/src" } },
+      "problemMatcher": []
+    },
+    {
+      "label": "Site : installer les dépendances",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["-m", "pip", "install", "-r", "web/requirements-dev.txt"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    }
+  ]
+}
