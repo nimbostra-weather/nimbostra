@@ -7,3 +7,7 @@ __pycache__/
 *.zarr/
 data/
 node_modules/
+
+# Synthetic data of the site (python -m web.demo build)
+web/demo-data/
+web/demo-data.tmp/

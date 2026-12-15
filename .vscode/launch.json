@@ -1,0 +1,45 @@
+{
+  // Site Nimbostra en local : voir web/developpement.md.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Site : données de démo",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "web.dev",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Site : démo, points d'arrêt (sans rechargement)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "web.dev",
+      "args": ["--no-reload"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Site : vraies données (.env)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "web.dev",
+      "args": ["--real"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Tests du site",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["web/tests", "-q"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

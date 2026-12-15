@@ -16,6 +16,9 @@ web/
 ├── app.py              routes des pages et de /places/*, API incluse sous /v1
 ├── places.py           index des lieux en mémoire
 ├── build_places.py     construction de l'index (GeoNames, La Poste)
+├── dev.py              lancement local (python -m web.dev)
+├── demo.py             données de démonstration hors ligne
+├── developpement.md    travailler en local
 ├── tests/              tests pytest du site
 ├── templates/          gabarits Jinja2 (front)
 │   ├── base.html       squelette commun
@@ -60,14 +63,9 @@ restent en JSON.
 
 ## Développement local
 
-```
-PYTHONPATH=src uvicorn web.app:app --reload --port 8001   # depuis la racine du dépôt
-```
-
-puis <http://127.0.0.1:8001/prevision/chambery/73000>. Pages, fichiers
-statiques et API sont sur la même origine : pas de CORS, pas de Caddy en
-local. Sans index des lieux (`PYTHONPATH=src python -m web.build_places build`), le site
-démarre mais la recherche répond 503 et les pages de lieu 404.
+Voir **web/developpement.md** : `python -m web.dev` lance le site avec des
+données de démonstration, hors ligne, avec rechargement automatique ; la
+configuration VS Code (`.vscode/`) le fait en un clic (`F5`).
 
 ## Production
 

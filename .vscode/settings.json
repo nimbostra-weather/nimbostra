@@ -1,0 +1,7 @@
+{
+  // Imports of src/ (api, ingest, point) and of web/ resolved by Pylance.
+  "python.analysis.extraPaths": ["src"],
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["web/tests"],
+  "files.exclude": { "web/demo-data": true, "**/__pycache__": true }
+}
