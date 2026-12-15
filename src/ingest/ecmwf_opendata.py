@@ -153,6 +153,10 @@ IFS_01 = OpenDataModel(
     optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
 )
+# Last lead time of the ensemble: +204 h (2026-12-15, Lionel) so that J+7 has
+# IFS-ENS beside GFS/GEFS in the clusters, also from the previous day's 12z run
+# (in use until the 00z is published); open data goes on to +360 h by 6 h.
+IFS_ENS_MAX_LEAD = 204
 # IFS ensemble at 0.25°, runs 00z and 12z (Lionel's choice, 2026-11-27): the 50
 # perturbed members of ``enfo ef`` (type pf in the index) plus the control
 # forecast ``oper fc`` at the same resolution as member 0, which also carries
@@ -168,6 +172,7 @@ IFS_ENS_CONTROL = OpenDataModel(
     optional_at_zero=("tp", "sf", "10fg"),
     optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
+    max_lead_hours=IFS_ENS_MAX_LEAD,
     package="control",
 )
 IFS_ENS_025 = OpenDataModel(
@@ -181,7 +186,8 @@ IFS_ENS_025 = OpenDataModel(
     optional=IFS_OPTIONAL,
     aliases=(("10fg3", "10fg"), ("10fg6", "10fg")),
     run_hours=(0, 12),
-    # ~29 000 range requests per run; 40 req/s keeps it under ~15 min.
+    max_lead_hours=IFS_ENS_MAX_LEAD,
+    # ~33 000 range requests per run; 40 req/s keeps it around 14 min.
     rate_per_second=40.0,
     workers=8,
     members=50,

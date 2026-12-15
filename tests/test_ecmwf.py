@@ -57,6 +57,9 @@ def test_steps_follow_the_open_data_schedule():
     steps = IFS_01.steps(RUN)
     assert steps[:3] == [0, 3, 6] and steps[-6:] == [141, 144, 150, 156, 162, 168]
     assert len(steps) == 53
+    ens = IFS_ENS_025.steps(RUN)  # ensemble: 36 h further (J+7, also from a 12z run)
+    assert ens[-7:] == [168, 174, 180, 186, 192, 198, 204] and len(ens) == 59
+    assert IFS_ENS_025.extra[0].steps(RUN) == ens  # the control follows
     short = IFS_01.steps(RUN.replace(hour=6))
     assert short[-1] == 144 and len(short) == 49
 
@@ -600,9 +603,9 @@ def test_ens_model_definition():
     assert IFS_ENS_CONTROL.file_url(ECMWF, RUN, 24).endswith(
         "/20261127/00z/ifs/0p25/oper/20261127000000-24h-oper-fc.grib2"
     )
-    assert len(IFS_ENS_025.steps(RUN)) == 53
-    # 53 lead times x 11 parameters x (50 members + control), plus the orography.
-    assert "about 29734 messages" in estimate(IFS_ENS_025, RUN)
+    assert len(IFS_ENS_025.steps(RUN)) == 59  # to +204 h
+    # 59 lead times x 11 parameters x (50 members + control), plus the orography.
+    assert "about 33100 messages" in estimate(IFS_ENS_025, RUN)
 
 
 def test_select_wants_every_member_once():
