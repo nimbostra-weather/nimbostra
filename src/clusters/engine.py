@@ -295,6 +295,7 @@ def coverage(r: ModelRead, grid: list[datetime], step: int) -> float:
 
 
 def _excluded(r: ModelRead, cov: float, config: ClusterConfig) -> dict:
+    """An ``excluded_models`` entry; ``previous`` marks the previous run of a model."""
     return {
         "model": r.model,
         "run": r.run.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -302,7 +303,7 @@ def _excluded(r: ModelRead, cov: float, config: ClusterConfig) -> dict:
         "reason": "window outside the run's range"
         if cov == 0
         else f"covers {cov:.0%} of the window (< {config.min_coverage:.0%})",
-    }
+    } | ({"previous": True} if r.previous else {})
 
 
 def align_members(
@@ -377,8 +378,7 @@ def align_members(
             if not any(
                 e["model"] == r.model and e.get("previous", False) == r.previous for e in excluded
             ):
-                entry = _excluded(r, covered[id(r)], config)
-                excluded.append(entry | ({"previous": True} if r.previous else {}))
+                excluded.append(_excluded(r, covered[id(r)], config))
             continue
         keep = np.ones(len(r.members), dtype=bool)
         dropped = []
@@ -392,7 +392,7 @@ def align_members(
         factor = config.range_factor(share)
         age = config.age_factor(r.age_hours) if r.previous else 1.0
         if config.family_weight(config.family(r.model)) * factor <= 0:
-            excluded.append({"model": r.model, "reason": "weight 0"})
+            excluded.append(_excluded(r, covered[id(r)], config) | {"reason": "weight 0"})
             continue
         s = {k: v[keep] for k, v in r.series.items()}
         t2m_raw = s.get("t2m")
@@ -733,16 +733,29 @@ def summarise(
 
     ``detail``: also every member's raw value (t2m without altitude correction)
     and weight in each mean (``detail_rows``), under ``detail``.
+
+    A step that no member of the cluster reaches (runs ending before the end
+    of the window: a cluster of AROME-PE and ICON-D2-EPS members) takes the
+    mean of every member of the window there, listed in ``window_mean_steps``,
+    instead of a null in the middle of a series.
     """
     sub = [members[i] for i in idx]
     f = {k: v[idx] for k, v in a.fields.items()}
     in_cluster = sorted({m.model for m in sub})
     series = {}
     rows: dict[str, list] = {}
+    gap = _uncovered(f["t2m"], a.fields["t2m"])
 
-    def mean(source: str, values: np.ndarray | None = None) -> np.ndarray:
+    def mean(
+        source: str, values: np.ndarray | None = None, everyone: np.ndarray | None = None
+    ) -> np.ndarray:
         values = f[source] if values is None else values
-        return _weighted_nanmean(values, mean_weights(sub, config, source))
+        out = _weighted_nanmean(values, mean_weights(sub, config, source))
+        if gap.any():
+            allv = a.fields[source] if everyone is None else everyone
+            w_all = mean_weights(members, config, source)
+            out[gap] = _weighted_nanmean(allv[:, gap], w_all)
+        return out
 
     def put(name: str, values: np.ndarray, source: str, raw: np.ndarray | None = None) -> None:
         provided = sorted(set(in_cluster) & a.providers.get(source, set()))
@@ -765,7 +778,8 @@ def summarise(
     put("temperature", mean("t2m"), "t2m", f["t2m"])
     put("precipitation", mean("precip3h"), "precip3h", f["precip3h"])
     speed = derived.wind_speed(f["u10"], f["v10"])
-    put("wind_speed", mean("u10", speed), "u10", speed)
+    speed_all = derived.wind_speed(a.fields["u10"], a.fields["v10"])
+    put("wind_speed", mean("u10", speed, speed_all), "u10", speed)
     u, v = mean("u10"), mean("v10")
     put("wind_direction", derived.wind_direction(u, v), "u10")
     put("wind_gust", mean("gust"), "gust", f["gust"])
@@ -787,11 +801,20 @@ def summarise(
     if previous:
         # Members of the previous runs (counted in by_model and sourcing too).
         out["previous_members"] = _member_ids(previous)
+    if gap.any():
+        out["window_mean_steps"] = [int(k) for k in np.nonzero(gap)[0]]
     if detail:
         out["detail"] = rows
     if a.hourly is not None:
-        out["hourly"] = summarise_hourly(idx, a.hourly, config, sub, detail)
+        out["hourly"] = summarise_hourly(idx, a.hourly, config, sub, detail, members)
     return out
+
+
+def _uncovered(cluster_t2m: np.ndarray, window_t2m: np.ndarray) -> np.ndarray:
+    """Steps where no member of the cluster has a value but some member of the window has."""
+    none_in = np.all(np.isnan(cluster_t2m), axis=0)
+    some_out = ~np.all(np.isnan(window_t2m), axis=0)
+    return none_in & some_out
 
 
 def _member_ids(members: list[Member]) -> dict[str, list[int]]:
@@ -818,36 +841,63 @@ def _sourcing(members: list[Member], values: np.ndarray, keep=None) -> dict[str,
 
 
 def summarise_hourly(
-    idx: np.ndarray, h: Hourly, config: ClusterConfig, members: list[Member], detail: bool = False
+    idx: np.ndarray,
+    h: Hourly,
+    config: ClusterConfig,
+    members: list[Member],
+    detail: bool = False,
+    everyone: list[Member] | None = None,
 ) -> dict:
     """Hourly weighted means of one cluster; smoothed values weigh ``interpolated_weight``.
 
     Each series says which models of the cluster were smoothed from a coarser
-    step there (``smoothed``) and the share of the weight they carry.
+    step there (``smoothed``) and the share of the weight they carry. With
+    ``everyone`` (every member of the window), an hour that no member of the
+    cluster reaches takes the mean of the window (``window_mean_hours``).
     """
     f = {k: v[idx] for k, v in h.fields.items()}
     nat = {k: v[idx] for k, v in h.native.items()}
+    gap = (
+        _uncovered(f["t2m"], h.fields["t2m"])
+        if everyone is not None
+        else np.zeros(f["t2m"].shape[1], dtype=bool)
+    )
 
     def weights(name: str) -> np.ndarray:
         factor = np.where(nat[name], 1.0, config.interpolated_weight)
         w = mean_weights(members, config, name)
         return w[:, None] * np.where(np.isnan(f[name]), 0.0, factor)
 
-    def mean(values: np.ndarray, ww: np.ndarray) -> np.ndarray:
+    def mean_of(values: np.ndarray, ww: np.ndarray) -> np.ndarray:
         den = ww.sum(axis=0)
         num = np.where(ww > 0, values, 0.0) * ww
         with np.errstate(invalid="ignore", divide="ignore"):
             return np.where(den > 0, num.sum(axis=0) / den, np.nan)
 
+    def window_mean(name: str, values: np.ndarray) -> np.ndarray:
+        factor = np.where(h.native[name], 1.0, config.interpolated_weight)
+        w = mean_weights(everyone, config, name)
+        return mean_of(values, w[:, None] * np.where(np.isnan(h.fields[name]), 0.0, factor))
+
+    def mean(values: np.ndarray, ww: np.ndarray, name: str = "", all_values=None) -> np.ndarray:
+        out = mean_of(values, ww)
+        if gap.any() and name:
+            full = h.fields[name] if all_values is None else all_values
+            out[gap] = window_mean(name, full)[gap]
+        return out
+
     series = {}
     rows: dict[str, list] = {}
 
-    def put(name: str, values: np.ndarray, source: str) -> None:
+    def put(name: str, values: np.ndarray, source: str, all_values=None) -> None:
         ww = weights(source)
         if detail:
             shown = f["t2m_raw"] if source == "t2m" else values
             rows[name] = detail_rows(members, shown, ww)
-        entry = {"units": DISPLAY_UNITS[name], "values": _round(mean(values, ww))}
+        entry = {
+            "units": DISPLAY_UNITS[name],
+            "values": _round(mean(values, ww, source, all_values)),
+        }
         smoothed_rows = ~nat[source] & ~np.isnan(f[source])
         smoothed = sorted({members[i].model for i in np.nonzero(smoothed_rows.any(axis=1))[0]})
         if smoothed:
@@ -864,8 +914,10 @@ def summarise_hourly(
     }
     put("temperature", f["t2m"], "t2m")
     put("precipitation", f["precip"], "precip")
-    put("wind_speed", derived.wind_speed(f["u10"], f["v10"]), "u10")
-    u, v = mean(f["u10"], weights("u10")), mean(f["v10"], weights("v10"))
+    speed_all = derived.wind_speed(h.fields["u10"], h.fields["v10"])
+    put("wind_speed", derived.wind_speed(f["u10"], f["v10"]), "u10", speed_all)
+    u = mean(f["u10"], weights("u10"), "u10")
+    v = mean(f["v10"], weights("v10"), "v10")
     series["wind_direction"] = {
         "units": DISPLAY_UNITS["wind_direction"],
         "values": _round(derived.wind_direction(u, v)),
@@ -874,6 +926,8 @@ def summarise_hourly(
     put("cloud_l", f["lcc"], "lcc")
     put("cloud_total", f["tcc"], "tcc")
     out = {"sourcing": sourcing, "series": series}
+    if gap.any():
+        out["window_mean_hours"] = [int(k) for k in np.nonzero(gap)[0]]
     if detail:
         out["detail"] = rows
     return out

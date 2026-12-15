@@ -119,10 +119,15 @@ Réponse (listes colonnaires, alignées sur `times` ou `hourly.times`) :
     `members` (numéros par modèle), `sourcing` (membres par modèle et par
     échéance), `series` (moyennes pondérées au pas de la fenêtre), `hourly`
     (première fenêtre seulement ; `smoothed` : modèles lissés depuis le pas
-    de 3 h, de poids 0,5) ; `most_likely` est l'indice du scénario le plus
-    probable de la fenêtre (jamais `others`) ;
+    de 3 h, de poids 0,5) ; `window_mean_steps` (indices dans `times`) et
+    `hourly.window_mean_hours` (indices dans `hourly.times`) : pas qu'aucun
+    membre du cluster n'atteint (runs qui s'arrêtent avant la fin de la
+    fenêtre), où la valeur est la moyenne de tous les membres de la
+    fenêtre au lieu de `null` ; `most_likely` est l'indice du scénario le
+    plus probable de la fenêtre (jamais `others`) ;
   - `models` (poids et `coverage` de chaque modèle retenu),
-    `excluded_models` (`coverage` sous 75 %), `distance` (variables
+    `excluded_models` (`coverage` sous 75 % ; `run`, et `previous: true`
+    pour le run précédent d'un modèle), `distance` (variables
     retenues ou écartées, rayon, dispersion) ;
   - une fenêtre qu'aucun modèle ne couvre a `error` et `excluded_models` à
     la place ;

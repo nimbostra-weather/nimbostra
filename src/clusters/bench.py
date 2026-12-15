@@ -344,7 +344,7 @@ def _print_synoptic(w: dict, point: Point, label: str) -> None:
         f"variables {d['variables']} radius {d['radius']} dropped {d['dropped']}"
     )
     for m in w["excluded_models"]:
-        print(f"  excluded {m['model']}: {m['reason']}")
+        print(f"  excluded {_run_label(m)}: {m['reason']}")
     for i, c in enumerate(w["clusters"]):
         mark = "*" if i == w["most_likely"] else " "
         s = c["series"]
@@ -387,7 +387,7 @@ def model_means(res, reads) -> list[dict]:
         if res.target is not None and o is not None:
             raw = t_mean + LAPSE * (res.target - o)
         speed = np.hypot(a.fields["u10"][idx], a.fields["v10"][idx])
-        spread = np.nanstd(t, axis=0) if len(idx) > 1 else np.zeros(t.shape[1])
+        spread = _col_std(t) if len(idx) > 1 else np.zeros(t.shape[1])
         rows.append(
             {
                 "model": model,
@@ -402,6 +402,23 @@ def model_means(res, reads) -> list[dict]:
             }
         )
     return rows
+
+
+def _run_label(entry: dict) -> str:
+    """``model run`` of an excluded_models entry, ``(previous)`` for a previous run."""
+    run = entry.get("run", "")
+    run = f" {run[8:10]}/{run[5:7]} {run[11:13]}Z" if run else ""  # " 15/12 06Z"
+    return f"{entry['model']}{run}" + (" (previous)" if entry.get("previous") else "")
+
+
+def _col_std(t: np.ndarray) -> np.ndarray:
+    """Standard deviation per column (member, time), NaN where no member has a
+    value (a step past the end of every run): no numpy warning."""
+    out = np.full(t.shape[1], np.nan)
+    ok = (~np.isnan(t)).any(axis=0)
+    if ok.any():
+        out[ok] = np.nanstd(t[:, ok], axis=0)
+    return out
 
 
 def _nanmean(values: np.ndarray) -> float:
@@ -485,7 +502,7 @@ def family_offsets(res, reads, config) -> dict[str, dict]:
             "wind": _nanmean(speed[sel]),
             "lcc": _nanmean(a.fields["lcc"][sel]),
             "tcc": _nanmean(a.fields["tcc"][sel]),
-            "spread": float(np.nanmean(np.nanstd(t[sel], axis=0))) if sel.sum() > 1 else 0.0,
+            "spread": _nanmean(_col_std(t[sel])) if sel.sum() > 1 else 0.0,
         }
     out = {}
     for f, row in means.items():
@@ -674,7 +691,7 @@ def _print_point(body: dict, point: Point, a: int, b: int, cfg) -> None:
     for m in body["models"]:
         print(f"  model {m}")
     for m in body["excluded_models"]:
-        print(f"  excluded {m}")
+        print(f"  excluded {_run_label(m)}: {m['reason']}")
     for i, c in enumerate(body["clusters"]):
         mark = "*" if i == body["most_likely"] else " "
         t = c["series"]["temperature"]["values"]
