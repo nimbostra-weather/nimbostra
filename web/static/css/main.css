@@ -1,0 +1,17 @@
+root {
+    --text-color: white;
+    --primary-bg-color: #2F4157;
+    --secondary-bg-color: #A9BCD0;
+    --accent-color: #C7A574;
+}
+
+body {
+    color: var(--text-color);
+    background-color: var(--primary-bg-color);
+
+    margin: 0;
+}
+
+a {
+    color: var(--accent-color);
+}
