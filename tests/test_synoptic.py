@@ -284,3 +284,56 @@ def test_lone_small_tube_goes_to_others_in_the_synoptic_engine():
     assert kinds == ["central", "others"]
     kinds = [c["kind"] for c in j6(replace(syn, others_min_tubes=2, fingerprint=""))["clusters"]]
     assert kinds == ["central", "tube"]
+
+
+def test_cluster_of_short_runs_takes_the_window_mean_where_it_has_no_member():
+    # IFS-ENS to +54 h at 5 degC; AROME-PE ending at +42 h at 15 degC: its own
+    # cluster, with no member at 45 and 48 h of the 0-48 h window.
+    long = _read("ifs-ens", range(1, 51), step=3, last=54, rain=1.0)
+    short = _read("arome-pe", range(1, 26), step=1, last=42, rain=1.0)
+    short.series["t2m"][:] = 15.0
+    res = cluster_point(
+        [long, short],
+        45.9,
+        6.1,
+        config.ClusterConfig(),
+        elevation=500.0,
+        start=RUN + 3 * H,
+        end=RUN + 48 * H,
+        hourly=True,
+        now=RUN + 1 * H,
+    )
+    body = res.body
+    times = body["times"]
+    warm = next(c for c in body["clusters"] if "arome-pe" in c["by_model"])
+    values = warm["series"]["temperature"]["values"]
+    assert None not in values
+    gap = [k for k, t in enumerate(times) if t > "2026-12-07T18:00:00Z"]  # after +42 h
+    assert gap and warm["window_mean_steps"] == gap
+    assert values[gap[0]] == pytest.approx(5.0, abs=0.1)  # window mean: IFS-ENS only there
+    assert values[0] == pytest.approx(15.0, abs=0.1)
+    cold = next(c for c in body["clusters"] if "arome-pe" not in c["by_model"])
+    assert "window_mean_steps" not in cold
+    hourly = warm["hourly"]
+    assert None not in hourly["series"]["temperature"]["values"]
+    assert hourly["window_mean_hours"]  # the hours after +42 h
+    assert None not in hourly["series"]["wind_speed"]["values"]
+
+
+def test_excluded_previous_run_is_marked():
+    from clusters.bench import _run_label
+
+    syn = config.load(engine="synoptic")
+    now = RUN + 4 * H
+    current = _read("arome-pe", range(1, 26), step=1, last=48)
+    old = _read("arome-pe", range(1, 26), step=1, last=48)
+    old.run, old.previous, old.age_hours = RUN - 6 * H, True, 6.0
+    old.times = [t - 6 * H for t in old.times]
+    ens = _read("ifs-ens", range(1, 51), last=168, rain=1.0)
+    body = cluster_days([ens, current, old], 45.9, 6.1, syn, elevation=500.0, now=now).body
+    j3 = next(w for w in body["windows"] if w["days"] == [3])
+    pe = [e for e in j3["excluded_models"] if e["model"] == "arome-pe"]
+    assert sorted(e.get("previous", False) for e in pe) == [False, True]
+    assert {e["run"] for e in pe} == {"2026-12-06T00:00:00Z", "2026-12-05T18:00:00Z"}
+    old_entry = next(e for e in pe if e.get("previous"))
+    assert _run_label(old_entry) == "arome-pe 05/12 18Z (previous)"

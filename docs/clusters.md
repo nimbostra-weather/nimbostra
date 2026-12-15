@@ -287,6 +287,14 @@ avec un poids plus faible que le run frais.
 - Le banc compare avec `--no-previous`. Supprimer la section revient aux
   derniers runs seuls (empreinte d'avant).
 
+Pas sans membre du cluster : une fenêtre accepte un modèle qui en couvre
+75 %, donc un cluster fait de modèles courts (AROME-PE, ICON-D2-EPS) peut
+n'avoir aucun membre aux derniers pas. La moyenne y était `null` (banc du
+2026-12-15 : « T 5.8..None ») ; elle prend désormais la moyenne de tous les
+membres de la fenêtre, pas listés dans `window_mean_steps` (et
+`hourly.window_mean_hours`), comme le repli « hors cluster » prévu pour la
+nébulosité totale.
+
 Risques connus : le run précédent peut garder en vie un scénario que le
 nouveau run a abandonné (cluster fait surtout de membres `previous_members`),
 et les deux runs d'un modèle sont corrélés à courte échéance.
